@@ -1,0 +1,13 @@
+services:
+  bot:
+    build: .
+    command: ["paper"]
+    env_file: .env
+    volumes:
+      - bot-data:/app/data
+    init: true
+    stop_grace_period: 30s
+    restart: "no"
+
+volumes:
+  bot-data:

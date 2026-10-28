@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "babla-bot"
+version = "0.1.0"
+description = "Small-budget BTCUSDT spot research and execution CLI"
+requires-python = ">=3.12"
+dependencies = ["pybit==5.17.0", "python-dotenv==1.2.4"]
+
+[project.scripts]
+babla-bot = "babla_bot.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["babla_bot*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
