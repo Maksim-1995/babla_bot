@@ -7,7 +7,7 @@ name = "babla-bot"
 version = "0.1.0"
 description = "Small-budget BTCUSDT spot research and execution CLI"
 requires-python = ">=3.12"
-dependencies = ["pybit==5.17.0", "python-dotenv==1.2.4"]
+dependencies = ["pybit==5.17.0", "python-dotenv==1.2.4", "openai==3.76.1"]
 
 [project.scripts]
 babla-bot = "babla_bot.cli:main"
@@ -19,3 +19,6 @@ include = ["babla_bot*"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q"
+
+[tool.setuptools.package-data]
+babla_bot = ["arena_sample.json"]

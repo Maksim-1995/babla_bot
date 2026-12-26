@@ -14,14 +14,14 @@ from .risk import RiskRejected, size_buy, update_day
 from .strategy import signal
 
 
-def validate_market(candles, quote, server_ms, slow_ema):
-    if abs(int(time.time() * 1000) - server_ms) > 5000:
+def validate_market(candles, quote, server_ms, slow_ema, *, clock=None):
+    if abs(int((clock or time.time)() * 1000) - server_ms) > 5000:
         raise ValueError("Часы компьютера расходятся с Bybit больше чем на 5 секунд; синхронизируйте NTP")
     if quote.bid <= ZERO or quote.ask < quote.bid or abs(server_ms - quote.timestamp) > 15000:
         raise ValueError("Недостоверная или устаревшая котировка")
     closed = [c for c in candles if c.timestamp + HOUR_MS <= server_ms]
     if len(closed) < slow_ema + 1:
-        raise ValueError("Недостаточно закрытых свечей для EMA")
+        raise ValueError("Недостаточно закрытых свечей")
     if server_ms - (closed[-1].timestamp + HOUR_MS) >= HOUR_MS:
         raise ValueError("Последняя закрытая свеча устарела")
     for i, candle in enumerate(closed):

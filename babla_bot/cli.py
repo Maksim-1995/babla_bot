@@ -13,6 +13,10 @@ from .models import D, HOUR_MS
 def parser():
     result = argparse.ArgumentParser(description="BTCUSDT spot: EMA, paper, Demo Trading, backtest. Капитал до 10 USDT.")
     sub = result.add_subparsers(dest="command")
+    arena = sub.add_parser("arena", help="Два paper-агента с заглушками")
+    arena.add_argument("--public", action="store_true", help="Публичные данные Bybit")
+    arena.add_argument("--once", action="store_true")
+    arena.add_argument("--report", action="store_true")
     for mode in ("paper", "demo", "live"):
         command = sub.add_parser(mode, help=f"Запуск режима {mode}")
         command.add_argument("--budget", type=D, help="Начальный капитал 0..10 USDT (верхняя граница включительно)")
@@ -74,6 +78,9 @@ def main(argv=None):
     args = parser().parse_args(argv)
     command = args.command or "paper"
     try:
+        if command == "arena":
+            from .arena import run
+            return run(args)
         if command in {"paper", "demo", "live"}:
             from .runner import run
 
