@@ -14,7 +14,8 @@ from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 
-from .arena_ai import PROMPT, VERSION, Provider, Stub, validate
+from .arena_ai import (MOZG_EFFORTS, MOZG_MODEL_PROFILES, PROMPT, VERSION,
+                       Provider, Stub, mozg_request, validate)
 from .config import Settings
 from .exchange import BybitClient
 from .execution import PaperExecutor, _link
@@ -25,11 +26,10 @@ from .runner import validate_market
 from .storage import ProcessLock, Storage
 
 PAID_CONFIRMATION = "I_UNDERSTAND_PAID_LLM_CALLS"
-PROVIDER_SPECS = {
-    "gpt": ("openai", "OPENAI", {"https://api.openai.com/v1"}),
-    "deepseek": ("deepseek", "DEEPSEEK",
-                 {"https://api.deepseek.com", "https://api.deepseek.com/v1"}),
-}
+OPENAI_SPEC = ("openai", "OPENAI", {"https://api.openai.com/v1"})
+MOZG_SPEC = ("mozg", "MOZG", {"https://api.mozg.world/v1"})
+DEEPSEEK_SPEC = ("deepseek", "DEEPSEEK",
+                 {"https://api.deepseek.com", "https://api.deepseek.com/v1"})
 REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 
 
@@ -103,6 +103,10 @@ class Config:
             raise ValueError("Проверьте параметры Arena")
         self.real = {}
         self.providers = {}
+        gpt_provider = (text(env.get("ARENA_GPT_PROVIDER")) or "openai").lower()
+        if gpt_provider not in {"openai", "mozg"}:
+            raise ValueError("ARENA_GPT_PROVIDER должен быть openai или mozg")
+        self.gpt_provider = gpt_provider
         if self.mode == "stub":
             self.providers = {name: Stub(get(name.upper() + "_ACTION", action))
                               for name, action in (("gpt", "BUY"), ("deepseek", "HOLD"))}
@@ -112,15 +116,22 @@ class Config:
             raise ValueError("Для real требуется ARENA_CONFIRM_PAID_LLM=" + PAID_CONFIRMATION)
         if not raw_experiment or raw_experiment == "trial1":
             raise ValueError("Для настоящих LLM задайте новый ARENA_EXPERIMENT_ID (не trial1)")
+        specs = {
+            "gpt": MOZG_SPEC if gpt_provider == "mozg" else OPENAI_SPEC,
+            "deepseek": DEEPSEEK_SPEC,
+        }
         missing = []
         if not text(env.get("ARENA_USD_USDT_RATE")):
             missing.append("ARENA_USD_USDT_RATE")
-        for name, (provider, prefix, allowed) in PROVIDER_SPECS.items():
+        for name, (provider, prefix, allowed) in specs.items():
             for key in (prefix + "_API_KEY", prefix + "_MODEL", prefix + "_BASE_URL"):
                 if not text(env.get(key)):
                     missing.append(key)
-            for suffix in ("INPUT_USD_PER_M", "OUTPUT_USD_PER_M",
-                           "CACHED_INPUT_USD_PER_M", "MONTHLY_USDT", "DAILY_REQUESTS"):
+            suffixes = ["DAILY_REQUESTS"]
+            if provider != "mozg":
+                suffixes += ["INPUT_USD_PER_M", "OUTPUT_USD_PER_M",
+                             "CACHED_INPUT_USD_PER_M", "MONTHLY_USDT"]
+            for suffix in suffixes:
                 if not text(env.get("ARENA_" + name.upper() + "_" + suffix)):
                     missing.append("ARENA_" + name.upper() + "_" + suffix)
         if missing:
@@ -129,7 +140,7 @@ class Config:
         rate = dec("USD_USDT_RATE", None)
         if rate <= ZERO:
             raise ValueError("ARENA_USD_USDT_RATE должен быть положительным")
-        for name, (provider, prefix, allowed) in PROVIDER_SPECS.items():
+        for name, (provider, prefix, allowed) in specs.items():
             key = text(env.get(prefix + "_API_KEY"))
             model = text(env.get(prefix + "_MODEL"))
             if model.startswith("stub-"):
@@ -140,31 +151,44 @@ class Config:
                     or parsed.query or parsed.fragment or url not in allowed):
                 raise ValueError(f"Неподтверждённый endpoint для {prefix}: разрешены только официальные")
             upper = name.upper()
-            prices = {}
-            for suffix, positive in (("INPUT_USD_PER_M", True),
-                                     ("OUTPUT_USD_PER_M", True),
-                                     ("CACHED_INPUT_USD_PER_M", False)):
-                value = dec(upper + "_" + suffix, None)
-                if value < ZERO or (positive and value <= ZERO):
-                    raise ValueError("Некорректный тариф ARENA_" + upper + "_" + suffix)
-                prices[suffix] = value
-            monthly = dec(upper + "_MONTHLY_USDT", None)
-            if monthly <= ZERO:
-                raise ValueError("Лимит ARENA_" + upper + "_MONTHLY_USDT должен быть положительным")
+            monthly = None
+            prices = {"INPUT_USD_PER_M": None, "OUTPUT_USD_PER_M": None,
+                      "CACHED_INPUT_USD_PER_M": None}
+            if provider != "mozg":
+                for suffix, positive in (("INPUT_USD_PER_M", True),
+                                         ("OUTPUT_USD_PER_M", True),
+                                         ("CACHED_INPUT_USD_PER_M", False)):
+                    value = dec(upper + "_" + suffix, None)
+                    if value < ZERO or (positive and value <= ZERO):
+                        raise ValueError("Некорректный тариф ARENA_" + upper + "_" + suffix)
+                    prices[suffix] = value
+                monthly = dec(upper + "_MONTHLY_USDT", None)
+                if monthly <= ZERO:
+                    raise ValueError("Лимит ARENA_" + upper + "_MONTHLY_USDT должен быть положительным")
             daily = integer(upper + "_DAILY_REQUESTS", 0)
             if daily < 1:
                 raise ValueError("Лимит ARENA_" + upper + "_DAILY_REQUESTS должен быть положительным")
             tokens = integer(upper + "_MAX_OUTPUT_TOKENS", self.tokens)
             if tokens < 20:
                 raise ValueError("ARENA_" + upper + "_MAX_OUTPUT_TOKENS должен быть не меньше 20")
-            effort = text(env.get("ARENA_" + upper + "_REASONING_EFFORT")).lower() or None
-            if effort and effort not in REASONING_EFFORTS:
-                raise ValueError("Некорректный reasoning_effort для " + upper)
-            thinking = "disabled"
-            if provider == "deepseek":
-                thinking = (text(env.get("ARENA_DEEPSEEK_THINKING")) or "disabled").lower()
-                if thinking not in {"enabled", "disabled"}:
-                    raise ValueError("ARENA_DEEPSEEK_THINKING должен быть enabled или disabled")
+            if provider == "mozg":
+                effort = text(env.get("ARENA_" + upper + "_REASONING_EFFORT")).lower() or None
+                if effort and effort not in MOZG_EFFORTS:
+                    raise ValueError("Некорректный reasoning_effort для " + upper)
+                profile = MOZG_MODEL_PROFILES.get(model)
+                if effort is None and profile and "none" in profile.get("efforts", set()):
+                    effort = "none"
+                mozg_request(model, tokens, effort)
+                thinking = "disabled"
+            else:
+                effort = text(env.get("ARENA_" + upper + "_REASONING_EFFORT")).lower() or None
+                if effort and effort not in REASONING_EFFORTS:
+                    raise ValueError("Некорректный reasoning_effort для " + upper)
+                thinking = "disabled"
+                if provider == "deepseek":
+                    thinking = (text(env.get("ARENA_DEEPSEEK_THINKING")) or "disabled").lower()
+                    if thinking not in {"enabled", "disabled"}:
+                        raise ValueError("ARENA_DEEPSEEK_THINKING должен быть enabled или disabled")
             self.providers[name] = Provider(
                 provider, model, url, key, timeout=self.timeout, tokens=tokens,
                 thinking=thinking, reasoning_effort=effort, allow_network=True)
@@ -181,6 +205,10 @@ class Config:
         if self.mode == "stub":
             return self.cost(len(PROMPT) + len(context), self.tokens)
         ac = self.real[name]
+        if ac.provider == "mozg":
+            # Mozg credits are reserved server-side for max_tokens; no invented
+            # USD tariff or reservation estimate is used locally.
+            return None
         # UTF-8 byte count is a conservative token upper bound for this ASCII JSON.
         max_input = len((PROMPT + context).encode("utf-8")) + 64
         rate = max(ac.input, ac.cached)
@@ -190,6 +218,8 @@ class Config:
         if self.mode == "stub":
             return self.cost(inputs, outputs)
         ac = self.real[name]
+        if ac.provider == "mozg":
+            return None
         # Missing cache breakdown is charged at the full input tariff (upper bound).
         cached_tokens = 0 if cached is None else cached
         return ((inputs - cached_tokens) * ac.input + cached_tokens * ac.cached
@@ -200,6 +230,11 @@ class Config:
             return encode(dict(source="stub", unit="USDT/1M", input=self.input,
                                output=self.output))
         ac = self.real[name]
+        if ac.provider == "mozg":
+            return encode(dict(source="mozg", currency="credits",
+                               credits_field="mozg.credits_spent",
+                               credits_reported="rounded_up",
+                               usd_equivalent=None, server_key_spend_limit=True))
         return encode(dict(source=ac.provider, unit="USD/1M", currency="USD",
                            input=ac.input, output=ac.output, cached_input=ac.cached,
                            usd_usdt_rate=ac.rate))
@@ -258,9 +293,12 @@ class Agent:
                 cached INTEGER, reasoning INTEGER, cost TEXT, action TEXT, reason TEXT,
                 link TEXT, PRIMARY KEY(experiment,agent,candle))""")
             columns = {row["name"] for row in self.sql.execute("PRAGMA table_info(decisions)")}
-            for column in ("cached", "reasoning"):
+            for column, kind in (("cached", "INTEGER"), ("reasoning", "INTEGER"),
+                                 ("response_model", "TEXT"), ("request_id", "TEXT"),
+                                 ("credits_spent", "TEXT"), ("credits_rounded", "INTEGER"),
+                                 ("provider_data", "TEXT")):
                 if column not in columns:
-                    self.sql.execute(f"ALTER TABLE decisions ADD COLUMN {column} INTEGER")
+                    self.sql.execute(f"ALTER TABLE decisions ADD COLUMN {column} {kind}")
         self.executor = PaperExecutor(self.db, self.s.fee_rate, self.s.max_slippage_bps)
         self.executor.recover()
         with self.sql:
@@ -295,18 +333,30 @@ class Agent:
                                    buy_limit_usdt=limit, last_action=last[0] if last else None,
                                    fee_rate=self.s.fee_rate, slippage_bps=self.s.max_slippage_bps))
         day = datetime.fromtimestamp(now / 1000, timezone.utc).date().isoformat()
-        rows = list(self.sql.execute("SELECT day,cost FROM decisions WHERE requested=1 "
-                                     "AND day LIKE ?", (day[:7] + "%",)))
-        maximum = cfg.max_cost(self.name, self.context)
-        daily = cfg.daily if self.acfg is None else self.acfg.daily
-        monthly = cfg.monthly if self.acfg is None else self.acfg.monthly
-        reason = "pending"
-        if sum(r["day"] == day for r in rows) >= daily:
-            reason = "daily limit"
-        elif any(r["cost"] is None for r in rows):
-            reason = "unknown cost"
-        elif sum(D(r["cost"]) for r in rows) + maximum > monthly:
-            reason = "monthly limit"
+        is_mozg = self.acfg is not None and self.acfg.provider == "mozg"
+        if is_mozg:
+            rows = list(self.sql.execute("SELECT day,credits_spent FROM decisions "
+                                         "WHERE requested=1 AND day LIKE ?",
+                                         (day[:7] + "%",)))
+            daily = self.acfg.daily
+            reason = "pending"
+            if sum(r["day"] == day for r in rows) >= daily:
+                reason = "daily limit"
+            elif any(r["credits_spent"] is None for r in rows):
+                reason = "unknown credits"
+        else:
+            rows = list(self.sql.execute("SELECT day,cost FROM decisions WHERE requested=1 "
+                                         "AND day LIKE ?", (day[:7] + "%",)))
+            maximum = cfg.max_cost(self.name, self.context)
+            daily = cfg.daily if self.acfg is None else self.acfg.daily
+            monthly = cfg.monthly if self.acfg is None else self.acfg.monthly
+            reason = "pending"
+            if sum(r["day"] == day for r in rows) >= daily:
+                reason = "daily limit"
+            elif any(r["cost"] is None for r in rows):
+                reason = "unknown cost"
+            elif sum(D(r["cost"]) for r in rows) + maximum > monthly:
+                reason = "monthly limit"
         tariff = cfg.tariff(self.name)
         with self.sql:
             self.sql.execute("""INSERT INTO decisions
@@ -316,10 +366,11 @@ class Agent:
         self.candle = candle
         return reason == "pending"
 
-    def finish(self, reason, link=None):
+    def finish(self, reason, link=None, request_id=None):
         with self.sql:
-            self.sql.execute("UPDATE decisions SET reason=?,link=? WHERE candle=?",
-                             (reason, link, self.candle))
+            self.sql.execute("""UPDATE decisions SET reason=?,link=?,
+                request_id=COALESCE(?,request_id) WHERE candle=?""",
+                (reason, link, request_id, self.candle))
 
     async def ask(self):
         try:
@@ -330,7 +381,10 @@ class Agent:
             code = getattr(exc, "status_code", None)
             label = (str(code) if isinstance(code, int) and 100 <= code <= 599
                      else type(exc).__name__)
-            self.finish("provider:" + label)
+            request_id = getattr(exc, "request_id", None)
+            if not isinstance(request_id, str) or not request_id or len(request_id) > 256:
+                request_id = None
+            self.finish("provider:" + label, request_id=request_id)
             return None
         try:
             action = validate(reply.content)
@@ -346,14 +400,50 @@ class Agent:
         if known and reasoning is not None and (
                 type(reasoning) is not int or not 0 <= reasoning <= o):
             known = False
-        cost = str(self.cfg.cost_for(self.name, i, o, cached)) if known else None
+        is_mozg = self.acfg is not None and self.acfg.provider == "mozg"
+        if is_mozg:
+            cost = None
+            credits = getattr(reply, "credits_spent", None)
+            if credits is not None and not isinstance(credits, bool):
+                try:
+                    credits = D(credits)
+                except Exception:
+                    credits = None
+                if credits is not None and credits < ZERO:
+                    credits = None
+            else:
+                credits = None
+            credits_rounded = (int(bool(getattr(reply, "credits_rounded", False)))
+                               if credits is not None else None)
+        else:
+            cost = str(self.cfg.cost_for(self.name, i, o, cached)) if known else None
+            credits = None
+            credits_rounded = None
+        response_model = getattr(reply, "response_model", None)
+        if not isinstance(response_model, str) or not response_model:
+            response_model = None
+        elif len(response_model) > 256:
+            response_model = response_model[:256]
+        request_id = getattr(reply, "request_id", None)
+        if not isinstance(request_id, str) or not request_id:
+            request_id = None
+        elif len(request_id) > 256:
+            request_id = request_id[:256]
+        provider_data = getattr(reply, "provider_data", None)
+        if not isinstance(provider_data, str) or not provider_data:
+            provider_data = None
+        elif len(provider_data) > 16384:
+            provider_data = None
         with self.sql:
             self.sql.execute("""UPDATE decisions SET action=?,inputs=?,outputs=?,cached=?,
-                reasoning=?,cost=?,reason=? WHERE candle=?""",
+                reasoning=?,cost=?,credits_spent=?,credits_rounded=?,response_model=?,
+                request_id=?,provider_data=?,reason=? WHERE candle=?""",
                 (action, i if known else None, o if known else None,
                  cached if known and type(cached) is int else None,
                  reasoning if known and type(reasoning) is int else None,
-                 cost, "ready" if action else "invalid JSON/contract", self.candle))
+                 cost, None if credits is None else str(credits), credits_rounded,
+                 response_model, request_id, provider_data,
+                 "ready" if action else "invalid JSON/contract", self.candle))
         return action
 
     def trade(self, action, q, now, stop=False):
@@ -411,18 +501,38 @@ class Agent:
                   "realized_pnl_usdt", "unrealized_pnl_usdt", "net_profit_usdt",
                   "return_pct", "max_drawdown_pct", "trade_count")
         result = {k: stats[k] for k in fields}
-        result.update(provider="OpenAI" if self.name == "gpt" else "DeepSeek",
-                      model=self.model,
-                      provider_mode="stub" if self.acfg is None else "real",
-                      tariff_currency="USDT" if self.acfg is None else "USD",
-                      fees_usdt=fees, stub_api_known_usdt=cost, api_known_usdt=cost,
-                      after_known_usdt=D(stats["net_profit_usdt"]) - cost,
-                      unknown_cost_calls=sum(r["requested"] and r["cost"] is None for r in rows),
-                      skipped=sum(r["reason"] not in ("Filled", "held") for r in rows),
-                      provider_errors=sum(r["reason"].startswith("provider:") for r in rows),
-                      last_reason=rows[-1]["reason"] if rows else None,
-                      last_stop_rejection=self.db.get_meta("stop_rejection"),
-                      usdt_hold_pnl=0)
+        is_mozg = self.acfg is not None and self.acfg.provider == "mozg"
+        if is_mozg:
+            credits = sum((D(r["credits_spent"]) for r in rows
+                           if r["credits_spent"] is not None), ZERO)
+            unknown_credits = sum(bool(r["requested"]) and r["credits_spent"] is None
+                                  for r in rows)
+            result.update(provider="MOZG", model=self.model,
+                          provider_mode="real", tariff_currency="credits",
+                          fees_usdt=fees, stub_api_known_usdt=ZERO,
+                          api_known_usdt=None, after_known_usdt=None,
+                          unknown_cost_calls=unknown_credits,
+                          credits_spent_reported_ceil=(None if unknown_credits else credits),
+                          credits_rounded_up=True,
+                          unknown_credits_calls=unknown_credits)
+        else:
+            result.update(provider="OpenAI" if self.name == "gpt" else "DeepSeek",
+                          model=self.model,
+                          provider_mode="stub" if self.acfg is None else "real",
+                          tariff_currency="USDT" if self.acfg is None else "USD",
+                          fees_usdt=fees, stub_api_known_usdt=cost, api_known_usdt=cost,
+                          after_known_usdt=D(stats["net_profit_usdt"]) - cost,
+                          unknown_cost_calls=sum(r["requested"] and r["cost"] is None for r in rows))
+        response_models = [r["response_model"] for r in rows if r["response_model"]]
+        request_ids = [r["request_id"] for r in rows if r["request_id"]]
+        result.update(
+            skipped=sum(r["reason"] not in ("Filled", "held") for r in rows),
+            provider_errors=sum(r["reason"].startswith("provider:") for r in rows),
+            last_reason=rows[-1]["reason"] if rows else None,
+            last_stop_rejection=self.db.get_meta("stop_rejection"),
+            response_model=response_models[-1] if response_models else None,
+            last_request_id=request_ids[-1] if request_ids else None,
+            usdt_hold_pnl=0)
         for key in ("inputs", "outputs", "requested", "cached", "reasoning"):
             result[key] = sum(r[key] or 0 for r in rows)
         for action in ("BUY", "SELL", "HOLD"):
@@ -435,10 +545,21 @@ class Agent:
 
 
 def compare(agents):
-    results = {a.name: a.report() for a in agents}
-    results.update(total_unknown_calls=sum(r["unknown_cost_calls"] for r in results.values()),
-                   total_stub_known_usdt=sum(r["stub_api_known_usdt"] for r in results.values()),
-                   total_api_known_usdt=sum(r["api_known_usdt"] for r in results.values()))
+    reports = {a.name: a.report() for a in agents}
+    known_usdt = [r["api_known_usdt"] for r in reports.values()]
+    results = dict(reports)
+    results.update(total_unknown_calls=sum(r["unknown_cost_calls"] for r in reports.values()),
+                   total_stub_known_usdt=sum(r["stub_api_known_usdt"] for r in reports.values()),
+                   total_api_known_usdt=(None if any(v is None for v in known_usdt)
+                                         else sum(known_usdt)))
+    mozg_reports = [r for r in reports.values() if "credits_spent_reported_ceil" in r]
+    if mozg_reports:
+        credit_values = [r["credits_spent_reported_ceil"] for r in mozg_reports]
+        results["total_credits_spent_reported_ceil"] = (
+            None if any(v is None for v in credit_values) else sum(credit_values, ZERO))
+        results["total_unknown_credits_calls"] = sum(
+            r["unknown_credits_calls"] for r in mozg_reports)
+        results["credits_rounded_up"] = True
     print(json.dumps(results, default=str, indent=2, ensure_ascii=False))
 
 
@@ -531,7 +652,7 @@ async def loop(client, agents, cfg, once, stopped):
 
 def run(args):
     env = dotenv_values(".env.arena", interpolate=False)
-    prefixes = ("ARENA_", "OPENAI_", "DEEPSEEK_")
+    prefixes = ("ARENA_", "OPENAI_", "DEEPSEEK_", "MOZG_")
     env.update({k: v for k, v in os.environ.items() if k.startswith(prefixes)})
     cfg = Config(env)
     with ExitStack() as stack:

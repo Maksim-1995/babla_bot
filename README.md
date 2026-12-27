@@ -173,8 +173,8 @@ docker compose run --rm bot report --input data/paper-report.json
 
 Команда `arena` ведёт два независимых виртуальных портфеля BTCUSDT Spot.
 По умолчанию решения выдают **заглушки**: сеть и платные вызовы отключены даже
-при наличии ключей. Реальный режим OpenAI/DeepSeek включается только явно и с
-подтверждением расходов. Arena всегда остаётся Paper Trading и использует
+при наличии ключей. Реальный режим MOZG/DeepSeek (а также прямой OpenAI для
+совместимости) включается только явно и с подтверждением расходов. Arena всегда остаётся Paper Trading и использует
 только `PaperExecutor`; приватные Bybit-запросы, реальные ордера и Live Trading
 из неё недоступны. Paper-результаты не гарантируют реальную доходность.
 
@@ -270,35 +270,59 @@ docker run --rm --network none babla-bot-arena:local arena
 * `ARENA_PROVIDER_MODE=real` и `ARENA_CONFIRM_PAID_LLM=I_UNDERSTAND_PAID_LLM_CALLS`;
 * новый `ARENA_EXPERIMENT_ID` (не `trial1` и не база заглушек);
 * `ARENA_USD_USDT_RATE` — явный положительный курс USD к USDT;
-* `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL` и
-  `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL`, `DEEPSEEK_BASE_URL`;
-* для каждого агента отдельные `ARENA_GPT_*` / `ARENA_DEEPSEEK_*`:
-  `DAILY_REQUESTS`, `MONTHLY_USDT`, `INPUT_USD_PER_M`, `OUTPUT_USD_PER_M`,
-  `CACHED_INPUT_USD_PER_M`, а также при необходимости `MAX_OUTPUT_TOKENS`,
-  `REASONING_EFFORT` и `ARENA_DEEPSEEK_THINKING=enabled|disabled`.
+* для GPT через MOZG: `ARENA_GPT_PROVIDER=mozg`, `MOZG_API_KEY`,
+  `MOZG_MODEL=openai/gpt-6-luna`, `MOZG_BASE_URL=https://api.mozg.world/v1`
+  и `ARENA_GPT_DAILY_REQUESTS`; тарифы и `MONTHLY_USDT` для MOZG не
+  задаются, лимит трат кредитов задаётся на стороне отдельного MOZG-ключа;
+* для DeepSeek: `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL`, `DEEPSEEK_BASE_URL`
+  и отдельные `ARENA_DEEPSEEK_*`: `DAILY_REQUESTS`, `MONTHLY_USDT`,
+  `INPUT_USD_PER_M`, `OUTPUT_USD_PER_M`, `CACHED_INPUT_USD_PER_M`, а также
+  при необходимости `MAX_OUTPUT_TOKENS`, `REASONING_EFFORT` и
+  `ARENA_DEEPSEEK_THINKING=enabled|disabled`;
+* общие для агента при необходимости: `ARENA_GPT_MAX_OUTPUT_TOKENS`,
+  `ARENA_GPT_REASONING_EFFORT` (для первого эксперимента с MOZG — `none`).
+  Прямой OpenAI (`ARENA_GPT_PROVIDER=openai`, `OPENAI_*` и полный набор
+  `ARENA_GPT_*_USD_PER_M`/`MONTHLY_USDT`) сохранён для совместимости.
 
 Ключи можно положить в `.env.arena` (файл в `.gitignore`) или передать
 переменными окружения процесса. Не коммитьте ключи. Endpoint'ы ограничены
-официальными HTTPS-адресами: `https://api.openai.com/v1` и
-`https://api.deepseek.com` (или `/v1`). Смена модели/провайдера и fallback
-не предусмотрены; для смены модели создайте новый эксперимент. Точные
-актуальные модели, тарифы и прогноз расходов на 24 запроса в сутки и
-720 запросов за 30 дней приведены в
-[docs/llm_integration_report.md](docs/llm_integration_report.md)
-(проверка официальных страниц 26.12.2026). Тарифы задаются вручную и
-сохраняются в каждом решении вместе с курсом к USDT; для DeepSeek указывайте
-консервативный peak-тариф либо обновляйте его вручную. Курс и тарифы могут
-меняться — сверяйте их перед запуском.
+официальными HTTPS-адресами: `https://api.mozg.world/v1`,
+`https://api.deepseek.com` (или `/v1`) и `https://api.openai.com/v1`
+(только для совместимости). Произвольные URL, HTTP, логин, query и fragment
+запрещены. Смена модели/провайдера и fallback не предусмотрены; для смены
+модели или провайдера создайте новый `ARENA_EXPERIMENT_ID`, не смешивая его
+с прошлым экспериментом `llm-mvp-2026-12` (история его ошибок и расходов
+сохранена). Точные актуальные модели, тарифы и прогноз расходов приведены в
+[docs/llm_integration_report.md](docs/llm_integration_report.md) и
+[docs/mozg_integration_report.md](docs/mozg_integration_report.md)
+(проверка официальных страниц 26.12–27.12.2026). Для DeepSeek тарифы
+задаются вручную и сохраняются в каждом решении вместе с курсом к USDT;
+указывайте консервативный peak-тариф либо обновляйте его вручную. Курс и
+тарифы могут меняться — сверяйте их перед запуском.
 
 Реальные запросы идут через официальный OpenAI SDK с `max_retries=0`,
-таймаутами и без доверия переменным прокси (`trust_env=False`). Учитываются
+таймаутами и без доверия переменным прокси (`trust_env=False`). MOZG
+используется как OpenAI-совместимый Chat Completions endpoint; учитываются
 `prompt_tokens`, `completion_tokens`, `cached_tokens` и `reasoning_tokens`
 (reasoning входит в выходные токены). Отсутствующий или противоречивый usage
 считается неизвестной стоимостью, а не нулём. Неизвестная стоимость после
 таймаута/сбоя блокирует новые вызовы этого агента до конца месяца UTC;
 повторный вызов по той же свече или после перезапуска не выполняется.
-Дневной лимит, месячный бюджет и запрет при неизвестной стоимости проверяются
-до отправки запроса. Сбой одного провайдера не блокирует второго.
+Дневной лимит, месячный бюджет (для DeepSeek/OpenAI) и запрет при неизвестной
+стоимости проверяются до отправки запроса. Сбой одного провайдера не
+блокирует второго.
+
+Для MOZG ведётся отдельный учёт кредитов: сохраняются usage, модель ответа,
+`X-Request-Id`, дополнительные данные `mozg` и поле `mozg.credits_spent`.
+По информации поддержки MOZG это поле округляется вверх, поэтому в отчёте и
+БД оно явно помечено как округлённое/верхняя оценка, а не точное списание.
+Кредиты MOZG не переводятся в USD или USDT и не сравниваются с тарифами
+прямого OpenAI; `api_known_usdt`/`after_known_usdt` для такого агента равны
+`null`, а `tariff_currency=credits`. Если `mozg.credits_spent` отсутствует или
+некорректен, стоимость считается неизвестной (`unknown_credits_calls`), а не
+нулевой, и блокирует новые вызовы до конца месяца UTC. Ограничения на число
+запросов сохранены, а лимит расходов обеспечивается отдельным MOZG-ключом с
+серверным лимитом кредитов; локальный резерв кредитов не выдумывается.
 
 Пример включения после заполнения `.env.arena`:
 
@@ -311,24 +335,37 @@ docker run --rm --network none babla-bot-arena:local arena
 
 В отчёте return_pct и max_drawdown_pct относятся к торговле. Комиссии уже
 включены в PnL. BTC-комиссия пересчитана по цене сделки. after_known_usdt
-вычитает известные модельные расходы. При ненулевом unknown_cost_calls
-полная стоимость неизвестна. Суммируются только API-расходы.
-`api_known_usdt` для реального режима пересчитан в USDT по явному курсу;
-`tariff_currency` показывает исходную валюту тарифа (`USD` для real,
-`USDT` для stub), `provider_mode` — `stub` или `real`. В decisions
-сохраняются расходы, токены, cached/reasoning и снимок тарифа;
-`provider_errors` считает ошибки вызовов.
+вычитает известные модельные расходы в USDT. При ненулевом
+`unknown_cost_calls`/`unknown_credits_calls` полная стоимость неизвестна.
+Суммируются только API-расходы. `api_known_usdt` для реального
+DeepSeek/OpenAI пересчитан в USDT по явному курсу, для MOZG он равен `null`
+(кредиты не конвертируются); `tariff_currency` показывает исходную валюту
+тарифа (`USD`/`USDT`/`credits`), `provider_mode` — `stub` или `real`.
+Для MOZG отчёт дополнительно содержит `credits_spent_reported_ceil`
+(сумма округлённых вверх значений), `credits_rounded_up=true`,
+`unknown_credits_calls`, а также последние `response_model` и
+`last_request_id`. В decisions сохраняются расходы, токены,
+cached/reasoning, `credits_spent`, `credits_rounded`, `response_model`,
+`request_id`, `provider_data` и снимок тарифа; `provider_errors` считает
+ошибки вызовов.
 BTC Hold показывает теоретическую покупку на весь капитал по первому ask
 с проскальзыванием и комиссией, переоценённую по последнему bid без продажи,
 округления и биржевых минимумов. USDT Hold даёт нулевой PnL.
 
-Адаптер `arena_ai.Provider` использует [OpenAI SDK](https://github.com/openai/openai-python)
-и [совместимый API DeepSeek](https://api-docs.deepseek.com/).
-По умолчанию он разрешает только `httpx2.MockTransport` и отклоняет сетевой
-транспорт без явного разрешения. Ответ модели проверяется строго по контракту
+Адаптер `arena_ai.Provider` использует [OpenAI SDK](https://github.com/openai/openai-python),
+[MOZG API](https://mozg.world/docs/api/) (Chat Completions,
+`https://api.mozg.world/v1`) и [совместимый API DeepSeek](https://api-docs.deepseek.com/).
+Для MOZG проверяется совместимость выбранных `max_tokens`, `response_format`
+и `reasoning_effort` с моделью (для первого эксперимента
+`openai/gpt-6-luna`: `max_tokens=64`, `response_format={"type":"json_object"}`,
+`reasoning_effort=none`); точный список `efforts` модели доступен в
+`GET /v1/models`. По умолчанию адаптер разрешает только
+`httpx2.MockTransport` и отклоняет сетевой транспорт без явного разрешения.
+Ответ модели проверяется строго по контракту
 `{"action": "BUY"|"SELL"|"HOLD"}` без дополнительных полей; невалидный JSON,
 незавершённый ответ или ошибка провайдера не приводят к сделке. Таймаут
 цикла прерывает ожидание, но запись остаётся с неизвестной стоимостью.
 Тесты подменяют транспорт локальным `MockTransport`, реальные ключи и сеть
 запрещены. Архитектура, тарифы, прогноз и ограничения описаны в
-[docs/llm_integration_report.md](docs/llm_integration_report.md).
+[docs/llm_integration_report.md](docs/llm_integration_report.md) и
+[docs/mozg_integration_report.md](docs/mozg_integration_report.md).
