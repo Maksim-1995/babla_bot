@@ -6,9 +6,10 @@ import sqlite3
 import uuid
 from dataclasses import asdict
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
-from .models import D, Fill, Portfolio, ZERO
+from .models import EXEC_VALUE_TOLERANCE, D, Fill, Portfolio, ZERO
 
 TERMINAL_STATUSES = {"Filled", "Cancelled", "Rejected", "Deactivated", "PartiallyFilledCanceled"}
 
@@ -56,7 +57,7 @@ class Storage:
             CREATE TABLE IF NOT EXISTS fills (
                 exec_id TEXT PRIMARY KEY, order_link_id TEXT NOT NULL, side TEXT NOT NULL,
                 qty TEXT NOT NULL, price TEXT NOT NULL, fee TEXT NOT NULL,
-                fee_coin TEXT NOT NULL, timestamp INTEGER NOT NULL
+                fee_coin TEXT NOT NULL, timestamp INTEGER NOT NULL, exec_value TEXT
             );
             CREATE TABLE IF NOT EXISTS observations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,6 +75,8 @@ class Storage:
         elif previous_mode != mode or D(self.get_meta("initial_capital")) != initial_capital:
             self.close()
             raise ValueError("Режим или начальный капитал не совпадает с существующей БД")
+        if "exec_value" not in {row["name"] for row in self.conn.execute("PRAGMA table_info(fills)")}:
+            self.conn.execute("ALTER TABLE fills ADD COLUMN exec_value TEXT")
 
     def _set_meta(self, key, value):
         self.conn.execute("INSERT INTO metadata(key,value) VALUES (?,?) "
@@ -102,25 +105,54 @@ class Storage:
     def _save_portfolio(self, state):
         self._set_meta("portfolio", json.dumps(asdict(state), default=str))
 
-    def save_portfolio(self, state):
+    def halt(self, reason):
+        with self.conn:
+            self._set_meta("halt_reason", reason)
+            self._set_meta("block_entries", "1")
+
+    def resume_entries(self):
+        if self.pending_orders() or self.get_meta("wallet_warning"):
+            raise ValueError("Сначала требуется сверка заявок и кошелька")
+        with self.conn:
+            self._set_meta("block_entries", "0")
+            self._set_meta("halt_reason", "")
+
+    def save_portfolio(self, state, *, exit_pending=None):
         if min(state.cash, state.btc, state.cost_basis) < ZERO:
             raise ValueError("Отрицательное состояние портфеля")
         with self.conn:
             self._save_portfolio(state)
+            if exit_pending is not None:
+                self._set_meta("exit_pending", "1" if exit_pending else "0")
 
     def reserve_order(self, link, side, qty, timestamp):
-        if side not in {"Buy", "Sell"} or D(qty) <= ZERO:
+        amount = D(qty)
+        if (not isinstance(link, str) or not link or side not in {"Buy", "Sell"}
+                or not amount.is_finite() or amount <= ZERO or not isinstance(timestamp, int)):
             raise ValueError("Некорректная заявка")
         with self.conn:
             cursor = self.conn.execute(
                 "INSERT OR IGNORE INTO orders(link,side,qty,timestamp,status) VALUES (?,?,?,?,?)",
-                (link, side, str(qty), timestamp, "Prepared"))
+                (link, side, str(amount), timestamp, "Prepared"))
         return cursor.rowcount == 1
 
     def update_order(self, link, status, exchange_id=""):
+        if not isinstance(status, str) or not status:
+            raise ValueError("Некорректный статус заявки")
+        if exchange_id is not None and (not isinstance(exchange_id, str) or exchange_id.strip() != exchange_id):
+            raise ValueError("Некорректный идентификатор заявки")
+        incoming = exchange_id or ""
         with self.conn:
-            self.conn.execute("UPDATE orders SET status=?,exchange_id=CASE WHEN ?='' THEN exchange_id ELSE ? END WHERE link=?",
-                              (status, exchange_id, exchange_id, link))
+            changed = self.conn.execute("""
+                UPDATE orders SET status=:status,
+                    exchange_id=CASE WHEN exchange_id='' THEN :incoming ELSE exchange_id END
+                WHERE link=:link AND (:incoming='' OR (
+                    exchange_id IN ('', :incoming) AND NOT EXISTS (
+                        SELECT 1 FROM orders WHERE exchange_id=:incoming AND link<>:link
+                    )))
+            """, {"link": link, "status": status, "incoming": incoming})
+            if changed.rowcount != 1:
+                raise ValueError("Несовпадение заявки или exchange_id; требуется сверка")
 
     def orders(self):
         return [dict(row) for row in self.conn.execute("SELECT * FROM orders ORDER BY timestamp,link")]
@@ -137,12 +169,29 @@ class Storage:
         """)
         return [dict(row) for row in rows]
 
+    def rounding_remainder(self, step, fee_rate):
+        """Only a completed sell can leave reusable step/fee dust."""
+        last = self.conn.execute("""
+            SELECT orders.side, orders.status, orders.qty, orders.link
+            FROM fills JOIN orders ON orders.link = fills.order_link_id
+            ORDER BY fills.rowid DESC LIMIT 1
+        """).fetchone()
+        if not last or last["side"] != "Sell" or last["status"] != "Filled":
+            return False
+        sold = D(last["qty"])
+        return (self.fill_quantity(last["link"]) == sold
+                and self.portfolio().btc < step * (1 + fee_rate) + sold * fee_rate)
+
     def pending_orders(self):
         return [order for order in self.orders() if order["status"] not in TERMINAL_STATUSES]
 
     def fill_quantity(self, link):
         rows = self.conn.execute("SELECT qty FROM fills WHERE order_link_id=?", (link,))
         return sum((D(row[0]) for row in rows), ZERO)
+
+    def fill_ids(self, link):
+        return {row[0] for row in self.conn.execute(
+            "SELECT exec_id FROM fills WHERE order_link_id=?", (link,))}
 
     def add_point(self, point):
         """Append one market observation without rewriting the history."""
@@ -154,59 +203,112 @@ class Storage:
         return [json.loads(row[0]) for row in self.conn.execute(
             "SELECT payload FROM observations ORDER BY id")]
 
-    def apply_fill(self, fill: Fill):
-        """Apply a fill and its balance effects in the same database transaction."""
-        if fill.side not in {"Buy", "Sell"} or min(fill.qty, fill.price) <= ZERO:
-            raise ValueError("Некорректное исполнение")
-        if fill.fee and fill.fee_coin not in {"BTC", "USDT"}:
+    @staticmethod
+    def _checked_fill(fill: Fill):
+        if (not isinstance(fill.exec_id, str) or not fill.exec_id or len(fill.exec_id) > 256
+                or fill.exec_id.strip() != fill.exec_id):
+            raise ValueError("Некорректный exec_id исполнения")
+        if not isinstance(fill.order_link_id, str) or not fill.order_link_id:
+            raise ValueError("Некорректная привязка исполнения к заявке")
+        if fill.side not in ("Buy", "Sell"):
+            raise ValueError("Некорректная сторона исполнения")
+        values = (fill.qty, fill.price, fill.fee)
+        if any(not isinstance(value, Decimal) or not value.is_finite() for value in values):
+            raise ValueError("Некорректные числа исполнения")
+        if fill.qty <= ZERO or fill.price <= ZERO or fill.fee < ZERO:
+            raise ValueError("Недопустимая цена, количество или отрицательная комиссия")
+        if fill.fee_coin not in ("BTC", "USDT"):
             raise ValueError("Неизвестная валюта комиссии")
+        if type(fill.timestamp) is not int or not 0 <= fill.timestamp < 253402300800000:
+            raise ValueError("Некорректное время исполнения")
+        value = fill.qty * fill.price
+        if not value.is_finite() or value <= ZERO:
+            raise ValueError("Некорректная стоимость исполнения")
+        if fill.exec_value is not None:
+            if (not isinstance(fill.exec_value, Decimal) or not fill.exec_value.is_finite() or fill.exec_value <= ZERO
+                    or abs(fill.exec_value - value) > EXEC_VALUE_TOLERANCE):
+                raise ValueError("execValue не совпадает с qty*price; требуется сверка")
+            value = fill.exec_value
+        if fill.fee >= (fill.qty if fill.fee_coin == "BTC" else value):
+            raise ValueError("Комиссия не может поглощать всё исполнение")
+        return value
+
+    def apply_fill(self, fill: Fill):
+        return self.apply_fills([fill])[0]
+
+    def apply_fills(self, fills):
+        """One exchange snapshot is committed in full or rolled back in full."""
         with self.conn:
-            if self.conn.execute("SELECT 1 FROM fills WHERE exec_id=?", (fill.exec_id,)).fetchone():
-                return False
-            order = self.conn.execute("SELECT side,qty FROM orders WHERE link=?", (fill.order_link_id,)).fetchone()
-            if order is None or order[0] != fill.side:
-                raise ValueError("Исполнение не принадлежит заявке бота")
-            state = self.portfolio()
-            previous = list(self.conn.execute("SELECT qty,price FROM fills WHERE order_link_id=?", (fill.order_link_id,)))
-            executed_qty = sum((D(row[0]) for row in previous), ZERO) + fill.qty
-            executed_value = sum((D(row[0]) * D(row[1]) for row in previous), ZERO) + fill.qty * fill.price
-            if (fill.side == "Sell" and executed_qty > D(order[1])) or (
-                fill.side == "Buy" and executed_value > D(order[1])):
-                raise ValueError("Исполнения превысили размер исходной заявки")
-            day = datetime.fromtimestamp(fill.timestamp / 1000, tz=timezone.utc).date().isoformat()
-            if state.day != day:
-                state.day = day
-                state.day_start_equity = state.equity(fill.price)
-                state.trades_today = 0
-            previous_fills = self.conn.execute("SELECT 1 FROM fills WHERE order_link_id=? LIMIT 1", (fill.order_link_id,)).fetchone()
-            value = fill.qty * fill.price
-            btc_fee = fill.fee if fill.fee_coin == "BTC" else ZERO
-            usdt_fee = fill.fee if fill.fee_coin == "USDT" else ZERO
-            if fill.side == "Buy":
-                received = fill.qty - btc_fee
-                spent = value + usdt_fee
-                if received <= ZERO or spent > state.cash:
-                    raise ValueError("Исполнение покупки превысило выделенный бюджет")
-                state.cash -= spent
-                state.btc += received
-                state.cost_basis += spent
-            else:
-                removed = fill.qty + btc_fee
-                if removed <= ZERO or removed > state.btc:
-                    raise ValueError("Продажа затрагивает BTC вне портфеля бота")
-                allocated_cost = state.cost_basis * removed / state.btc
-                proceeds = value - usdt_fee
-                state.cash += proceeds
-                state.btc -= removed
-                state.cost_basis -= allocated_cost
-                state.realized_pnl += proceeds - allocated_cost
-            if previous_fills is None:
-                state.trades_today += 1
-            self.conn.execute("INSERT INTO fills VALUES (?,?,?,?,?,?,?,?)", (
-                fill.exec_id, fill.order_link_id, fill.side, str(fill.qty),
-                str(fill.price), str(fill.fee), fill.fee_coin, fill.timestamp))
-            self._save_portfolio(state)
+            return [self._apply_fill(fill) for fill in fills]
+
+    def _apply_fill(self, fill):
+        value = self._checked_fill(fill)
+        order = self.conn.execute(
+            "SELECT side,qty,exchange_id FROM orders WHERE link=?", (fill.order_link_id,)).fetchone()
+        if (order is None or order["side"] != fill.side or fill.symbol not in (None, "BTCUSDT")
+                or (fill.order_id is not None and fill.order_id != order["exchange_id"])):
+            raise ValueError("Исполнение не принадлежит заявке бота")
+        duplicate = self.conn.execute("SELECT * FROM fills WHERE exec_id=?", (fill.exec_id,)).fetchone()
+        if duplicate is not None:
+            original = (duplicate["order_link_id"], duplicate["side"], D(duplicate["qty"]),
+                        D(duplicate["price"]), D(duplicate["fee"]), duplicate["fee_coin"],
+                        duplicate["timestamp"], self._fill_value(duplicate))
+            incoming = (fill.order_link_id, fill.side, fill.qty, fill.price,
+                        fill.fee, fill.fee_coin, fill.timestamp, value)
+            if original != incoming:
+                raise ValueError("Дубликат exec_id с другим содержимым; требуется сверка")
+            return False
+        state = self.portfolio()
+        if min(state.cash, state.btc, state.cost_basis) < ZERO:
+            raise ValueError("Отрицательный остаток до исполнения; требуется сверка")
+        previous = list(self.conn.execute(
+            "SELECT qty,price,exec_value FROM fills WHERE order_link_id=?", (fill.order_link_id,)))
+        executed_qty = sum((D(row["qty"]) for row in previous), ZERO) + fill.qty
+        executed_value = sum((self._fill_value(row) for row in previous), ZERO) + value
+        if (fill.side == "Sell" and executed_qty > D(order["qty"])) or (
+            fill.side == "Buy" and executed_value > D(order["qty"])):
+            raise ValueError("Исполнения превысили размер исходной заявки")
+        day = datetime.fromtimestamp(fill.timestamp / 1000, tz=timezone.utc).date().isoformat()
+        if state.day != day and (not state.day or day > state.day):
+            state.day = day
+            state.day_start_equity = state.equity(fill.price)
+            state.trades_today = 0
+        btc_fee = fill.fee if fill.fee_coin == "BTC" else ZERO
+        usdt_fee = fill.fee if fill.fee_coin == "USDT" else ZERO
+        if fill.side == "Buy":
+            received = fill.qty - btc_fee
+            spent = value + usdt_fee
+            if received <= ZERO or spent > state.cash:
+                raise ValueError("Исполнение покупки превысило выделенный бюджет")
+            state.cash -= spent
+            state.btc += received
+            state.cost_basis += spent
+        else:
+            removed = fill.qty + btc_fee
+            if removed <= ZERO or removed > state.btc:
+                raise ValueError("Продажа затрагивает BTC вне портфеля бота")
+            allocated_cost = state.cost_basis * removed / state.btc
+            proceeds = value - usdt_fee
+            state.cash += proceeds
+            state.btc -= removed
+            state.cost_basis -= allocated_cost
+            state.realized_pnl += proceeds - allocated_cost
+        if min(state.cash, state.btc, state.cost_basis) < ZERO:
+            raise ValueError("Отрицательный остаток после исполнения; требуется сверка")
+        if not previous and state.day == day:
+            state.trades_today += 1
+        self.conn.execute("""
+            INSERT INTO fills(exec_id,order_link_id,side,qty,price,fee,fee_coin,timestamp,exec_value)
+            VALUES (?,?,?,?,?,?,?,?,?)
+        """, (fill.exec_id, fill.order_link_id, fill.side, str(fill.qty), str(fill.price),
+              str(fill.fee), fill.fee_coin, fill.timestamp, str(value)))
+        self._save_portfolio(state)
         return True
+
+    @staticmethod
+    def _fill_value(row):
+        # Pre-migration entries were accounted for at exactly qty * price.
+        return D(row["exec_value"]) if row["exec_value"] is not None else D(row["qty"]) * D(row["price"])
 
     def close(self):
         self.conn.close()

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_DOWN
 
+EXEC_VALUE_TOLERANCE = Decimal("0.000001")  # USDT rounding only
 ZERO = Decimal("0")
 ONE = Decimal("1")
 HOUR_MS = 3_600_000
@@ -80,3 +81,6 @@ class Fill:
     fee: Decimal
     fee_coin: str
     timestamp: int
+    exec_value: Decimal | None = None
+    order_id: str | None = None
+    symbol: str | None = None

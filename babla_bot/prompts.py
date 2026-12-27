@@ -1,0 +1,28 @@
+"""Explicit, immutable prompt registry. No runtime hot reload."""
+from pathlib import Path
+import hashlib
+
+DIRECTORY = Path(__file__).with_name("prompts")
+REGISTERED = {
+    "spot-v1": {
+        "file": "spot-v1.txt",
+        "sha256": "f640a54d9fd7578c145216cc63f791342d712d0f5cc8c7cea21f46ebf3312b2f",
+        "approved": True,
+    },
+}
+CANDIDATE_FILES = {"spot-v2": "spot-v2.candidate.txt"}
+
+
+def load_prompt(version):
+    spec = REGISTERED.get(version)
+    if spec is None:
+        raise ValueError("Незарегистрированная версия промпта: " + str(version))
+    data = (DIRECTORY / spec["file"]).read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != spec["sha256"]:
+        raise ValueError("Хеш промпта не совпадает с зарегистрированным")
+    return data.decode("utf-8")
+
+
+def prompt_sha256(version):
+    return hashlib.sha256(load_prompt(version).encode("utf-8")).hexdigest()

@@ -79,15 +79,18 @@ def completion(content='{"action":"HOLD"}', finish_reason="stop", usage_value="d
 
 
 def responder(content='{"action":"HOLD"}', *, status=200, finish_reason="stop",
-              usage_value="default", requests=None):
+              usage_value="default", requests=None, model=None):
     def handler(request):
+        body = json.loads(request.content)
         if requests is not None:
-            requests.append(json.loads(request.content))
+            requests.append(body)
         if status != 200:
             return httpx2.Response(status, json={
                 "error": {"message": "internal sk-test-not-in-log", "type": "api_error",
                           "code": "fixture"}})
-        return httpx2.Response(status, json=completion(content, finish_reason, usage_value))
+        payload = completion(content, finish_reason, usage_value)
+        payload["model"] = model or body["model"]
+        return httpx2.Response(status, json=payload)
 
     return handler
 
@@ -404,7 +407,9 @@ def test_real_stop_during_model_wait_and_stale_answer(tmp_path, monkeypatch):
                 if len(gpt.db.orders()) >= 2:
                     break
                 await asyncio.sleep(.01)
-            return httpx2.Response(200, json=completion('{"action":"BUY"}'))
+            payload = completion('{"action":"BUY"}')
+            payload["model"] = "gpt-6-luna"
+            return httpx2.Response(200, json=payload)
 
         gpt.provider = replace(gpt.provider, transport=transport(slow))
         cfg.timeout = 3

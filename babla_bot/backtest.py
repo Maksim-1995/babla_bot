@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from .models import Candle, D, HOUR_MS, Instrument, ONE, Portfolio, ZERO, floor_step
 from .reporting import build_report, json_ready
-from .risk import RiskRejected, size_buy, update_day
+from .risk import RiskRejected, buy_fill, check_buy_exit, sell_quantity, size_buy, update_day
 from .strategy import crossover, ema_values
 
 if TYPE_CHECKING:
@@ -72,10 +72,10 @@ def _execution_price(price: Decimal, side: str, settings: Settings) -> Decimal:
 
 
 def _buy(state: Portfolio, notional: Decimal, price: Decimal, instrument: Instrument, settings: Settings) -> tuple[Decimal, Decimal]:
-    quantity = floor_step(notional / price, instrument.qty_step)
-    if quantity < instrument.min_qty or quantity > instrument.max_qty or quantity * price < instrument.min_notional:
+    quantity, spent = buy_fill(notional, price, instrument)
+    if (quantity <= ZERO or quantity < instrument.min_qty or quantity > instrument.max_qty
+            or notional < instrument.min_notional or spent < instrument.min_notional):
         raise RiskRejected("Размер покупки после округления ниже минимума биржи или выше максимума")
-    spent = quantity * price
     if spent > state.cash:
         raise RiskRejected("Недостаточно выделенного виртуального баланса")
     # Typical spot buy fee is charged in received BTC. The actual adapter reads
@@ -90,8 +90,9 @@ def _buy(state: Portfolio, notional: Decimal, price: Decimal, instrument: Instru
 
 
 def _sell(state: Portfolio, price: Decimal, instrument: Instrument, settings: Settings) -> tuple[Decimal, Decimal] | None:
-    quantity = min(floor_step(state.btc, instrument.qty_step), instrument.max_qty)
-    if quantity <= ZERO or quantity < instrument.min_qty or quantity * price < instrument.min_notional:
+    quantity = sell_quantity(state.btc, price, instrument, settings.fee_rate,
+                             reserve_base_fee=True)
+    if quantity is None:
         return None
     proceeds = quantity * price
     fee = proceeds * settings.fee_rate
@@ -117,7 +118,7 @@ def _point(state: Portfolio, timestamp: int, price: Decimal) -> dict:
 def _benchmark(candles: list[Candle], settings: Settings, instrument: Instrument) -> dict:
     state = Portfolio(cash=settings.initial_capital)
     buy_price = _execution_price(candles[0].open, "Buy", settings)
-    buy_notional = settings.initial_capital
+    buy_notional = floor_step(settings.initial_capital, instrument.quote_step)
     try:
         _buy(state, buy_notional, buy_price, instrument, settings)
     except RiskRejected:
@@ -166,14 +167,19 @@ def _simulate(candles: list[Candle], warmup: list[Candle], settings: Settings, i
                 qty, fee = sale
                 trades.append({"side": "Sell", "timestamp": candle.timestamp, "signal_timestamp": previous_timestamp,
                                "qty": qty, "price": price, "fee": fee, "fee_coin": "USDT", "reason": "EMA"})
-                remaining = floor_step(state.btc, instrument.qty_step)
-                position_open = remaining > ZERO and remaining >= instrument.min_qty and remaining * candle.open >= instrument.min_notional
+                remaining = state.btc
+                sellable = (remaining > ZERO and sell_quantity(
+                    remaining, price, instrument, settings.fee_rate,
+                    reserve_base_fee=True) is not None)
+                position_open = bool(sellable)
             else:
                 skipped.append({"timestamp": candle.timestamp, "reason": "Продажа ниже биржевого минимума; BTC остаётся на балансе"})
         elif decision == "buy" and not position_open:
             price = _execution_price(candle.open, "Buy", settings)
+            reference = candle.open * (ONE + settings.simulation_spread_bps / D("20000"))
             try:
-                notional = size_buy(state, price, instrument, settings, settings.simulation_spread_bps)
+                notional = size_buy(state, reference, instrument, settings, settings.simulation_spread_bps)
+                check_buy_exit(notional, price, instrument, settings, settings.simulation_spread_bps, state)
                 quantity, fee = _buy(state, notional, price, instrument, settings)
             except RiskRejected as exc:
                 skipped.append({"timestamp": candle.timestamp, "reason": str(exc)})
@@ -195,8 +201,11 @@ def _simulate(candles: list[Candle], warmup: list[Candle], settings: Settings, i
                     qty, fee = sale
                     trades.append({"side": "Sell", "timestamp": candle.timestamp, "signal_timestamp": candle.timestamp,
                                    "qty": qty, "price": price, "fee": fee, "fee_coin": "USDT", "reason": "STOP"})
-                    remaining = floor_step(state.btc, instrument.qty_step)
-                    position_open = remaining > ZERO and remaining >= instrument.min_qty and remaining * candle.open >= instrument.min_notional
+                    remaining = state.btc
+                    sellable = (remaining > ZERO and sell_quantity(
+                        remaining, price, instrument, settings.fee_rate,
+                        reserve_base_fee=True) is not None)
+                    position_open = bool(sellable)
                 else:
                     skipped.append({"timestamp": candle.timestamp, "reason": "Стоп: остаток BTC ниже биржевого минимума, продажа невозможна"})
         state.peak_equity = max(state.peak_equity, state.equity(candle.close))

@@ -2,8 +2,21 @@ from unittest.mock import Mock
 
 import pytest
 
-from babla_bot.exchange import BybitClient, ExchangeError
+from babla_bot.exchange import BybitClient, ExchangeError, _PRIVATE_FACTORY
+from babla_bot.config import Settings
+from babla_bot.storage import Storage
+from babla_bot.execution import create_private_executor
 from babla_bot.models import D
+
+
+def demo_client(secret="secret"):
+    settings = Settings(mode="demo", api_key="key", api_secret=secret)
+    storage = Storage(":memory:", "demo", D(10))
+    try:
+        client, _, _ = create_private_executor(settings, storage, instrument=Mock())
+        return client
+    finally:
+        storage.close()
 
 
 def ok(result, **extra):
@@ -28,7 +41,7 @@ def test_paper_never_constructs_authenticated_client_and_rejects_private_calls(s
 
 
 def test_demo_uses_distinct_endpoint_not_testnet(sdk):
-    BybitClient("demo", "key", "secret")
+    demo_client()
     assert sdk.call_args.kwargs["demo"] is True
     assert sdk.call_args.kwargs["testnet"] is False
     assert sdk.call_args.kwargs["max_retries"] == 1
@@ -55,10 +68,11 @@ def test_spot_instrument_uses_current_filters_not_deprecated_qty(sdk):
 
 @pytest.mark.parametrize("side,unit,quantity", [("Buy", "quoteCoin", "5.1234567"), ("Sell", "baseCoin", "0.000123")])
 def test_market_orders_are_spot_cash_only_with_explicit_units(sdk, side, unit, quantity):
-    client = BybitClient("demo", "key", "secret")
+    client = demo_client()
     client.public.get_instruments_info.return_value = instrument_response()
     client.private.place_order.return_value = ok({"orderId": "exchange-order"})
-    client.place_market(side, D(quantity), "bb-test-order", D(5))
+    instrument = client.get_instrument()
+    client.place_market(side, D(quantity), "bb-test-order", D(5), instrument=instrument, before_post=Mock(), _factory=_PRIVATE_FACTORY)
     params = client.private.place_order.call_args.kwargs
     assert params["category"] == "spot"
     assert params["symbol"] == "BTCUSDT"
@@ -68,11 +82,12 @@ def test_market_orders_are_spot_cash_only_with_explicit_units(sdk, side, unit, q
 
 
 def test_post_is_attempted_once_and_exception_is_redacted(sdk):
-    client = BybitClient("demo", "key", "super-secret")
+    client = demo_client("super-secret")
     client.public.get_instruments_info.return_value = instrument_response()
+    instrument = client.get_instrument()
     client.private.place_order.side_effect = TimeoutError("super-secret signed headers")
     with pytest.raises(ExchangeError) as error:
-        client.place_market("Buy", D(5), "bb-test", D(5))
+        client.place_market("Buy", D(5), "bb-test", D(5), instrument=instrument, before_post=Mock(), _factory=_PRIVATE_FACTORY)
     assert client.private.place_order.call_count == 1
     assert "super-secret" not in str(error.value)
 
@@ -86,7 +101,7 @@ def test_get_has_bounded_retries(sdk):
 
 
 def test_wallet_subtracts_locked_margin_and_bonus_and_rejects_borrow(sdk):
-    client = BybitClient("demo", "key", "secret")
+    client = demo_client()
     coin = dict(coin="USDT", walletBalance="20", locked="3", totalOrderIM="2", totalPositionIM="1", bonus="4", borrowAmount="0", spotBorrow="0")
     client.private.get_wallet_balance.return_value = ok({"list": [{"coin": [coin]}]})
     assert client.balances()["USDT"] == 10
@@ -96,8 +111,10 @@ def test_wallet_subtracts_locked_margin_and_bonus_and_rejects_borrow(sdk):
 
 
 def test_execution_fee_currency_and_pagination(sdk):
-    client = BybitClient("demo", "key", "secret")
-    row = dict(execId="1", orderLinkId="bb-test", side="Buy", execQty="0.0001", execPrice="50000", execFee="0.0000001", feeCurrency="BTC", execTime="1000")
+    client = demo_client()
+    row = dict(execId="1", orderLinkId="bb-test", orderId="order-1", symbol="BTCUSDT",
+               side="Buy", execQty="0.0001", execPrice="50000",
+               execValue="5", execFee="0.0000001", feeCurrency="BTC", execTime="1000")
     client.private.get_executions.side_effect = [ok({"list": [row], "nextPageCursor": "next"}), ok({"list": [], "nextPageCursor": ""})]
     execution = client.fills("bb-test")[0]
     assert execution.fee_coin == "BTC"
@@ -106,7 +123,7 @@ def test_execution_fee_currency_and_pagination(sdk):
 
 
 def test_execution_never_guesses_nonzero_fee_currency(sdk):
-    client = BybitClient("demo", "key", "secret")
+    client = demo_client()
     row = dict(orderLinkId="bb-test", execFee="0.01", feeCurrency="")
     client.private.get_executions.return_value = ok({"list": [row]})
     with pytest.raises(ExchangeError, match="валюта"):
@@ -114,9 +131,12 @@ def test_execution_never_guesses_nonzero_fee_currency(sdk):
 
 
 def test_find_order_falls_back_to_history_after_realtime_cache_loss(sdk):
-    client = BybitClient("demo", "key", "secret")
+    client = demo_client()
     client.private.get_open_orders.return_value = ok({"list": []})
-    client.private.get_order_history.return_value = ok({"list": [{"orderLinkId": "bb-test", "orderStatus": "Filled"}]})
+    client.private.get_order_history.return_value = ok({"list": [{
+        "orderLinkId": "bb-test", "orderId": "order-1", "symbol": "BTCUSDT",
+        "side": "Buy", "orderStatus": "Filled", "qty": "5", "cumExecQty": "0.0001",
+        "marketUnit": "quoteCoin", "cumExecValue": "5"}]})
     assert client.find_order("bb-test")["orderStatus"] == "Filled"
 
 
@@ -127,3 +147,72 @@ def test_candles_are_ascending_and_hourly_spot(sdk):
     assert [c.timestamp for c in candles] == [1000, 2000]
     assert client.public.get_kline.call_args.kwargs["interval"] == "60"
     assert client.public.get_kline.call_args.kwargs["category"] == "spot"
+
+
+def order_row(**changes):
+    row = dict(orderLinkId="link", orderId="id", side="Buy", symbol="BTCUSDT",
+               marketUnit="quoteCoin", qty="5", orderStatus="New", cumExecQty="0", cumExecValue="0")
+    return {**row, **changes}
+
+
+@pytest.mark.parametrize("change", [
+    {"orderId": "other"}, {"orderLinkId": "foreign"}, {"symbol": "ETHUSDT"},
+    {"qty": "6"}, {"marketUnit": "baseCoin"}, {"orderStatus": "Cancelled"},
+    {"orderStatus": "Filled", "cumExecQty": ".0001", "cumExecValue": "5"},
+])
+def test_inconsistent_realtime_and_history_require_consistent_reread(sdk, change):
+    client = demo_client()
+    client.private.get_open_orders.return_value = ok({"list": [order_row()]})
+    client.private.get_order_history.return_value = ok({"list": [order_row(**change)]})
+    with pytest.raises(ExchangeError):
+        client.find_order("link")
+    cancelled = order_row(orderStatus="Cancelled")
+    client.private.get_open_orders.return_value = ok({"list": [cancelled]})
+    client.private.get_order_history.return_value = ok({"list": [cancelled]})
+    assert client.find_order("link") == cancelled
+
+
+@pytest.mark.parametrize("result", [{}, {"list": None}, {"list": [None]}, {"list": [{}]}])
+def test_incomplete_realtime_response_is_not_an_empty_list(sdk, result):
+    client = demo_client()
+    client.private.get_open_orders.return_value = ok(result)
+    client.private.get_order_history.return_value = ok({"list": [order_row()]})
+    with pytest.raises(ExchangeError):
+        client.find_order("link")
+
+
+@pytest.mark.parametrize("invalid", [
+    {"execFee": "-0.0001"}, {"execFee": "NaN"}, {"execFee": "Infinity"}, {"execFee": ""},
+    {"feeCurrency": "ETH"}, {"feeCurrency": ""}, {"execFee": "0.0001"},
+    {"execValue": "4.9999989"}, {"execValue": "NaN"}, {"execValue": "0"}, {"execValue": ""},
+    {"orderId": ""}, {"symbol": "ETHUSDT"}, {"execId": None}, {"orderLinkId": "foreign"},
+])
+def test_malformed_exchange_fill_is_rejected(sdk, invalid):
+    client = demo_client()
+    row = dict(execId="e", orderLinkId="link", orderId="id", symbol="BTCUSDT", side="Buy",
+               execQty=".0001", execPrice="50000", execValue="5", execFee=".0000001",
+               feeCurrency="BTC", execTime="1000")
+    client.private.get_executions.return_value = ok({"list": [{**row, **invalid}]})
+    with pytest.raises(ExchangeError):
+        client.fills("link")
+
+
+@pytest.mark.parametrize("coins", [
+    [], [{"coin": "BTC", "walletBalance": "-1"}],
+    [{"coin": "USDT", "walletBalance": "10", "locked": "-2"}],
+    [{"coin": "BTC", "walletBalance": "1", "bonus": "NaN"}],
+    [{"coin": "USDT", "walletBalance": "1", "locked": "2"}],
+    [{"coin": "BTC", "walletBalance": "1"}] * 2,
+])
+def test_wallet_rejects_missing_duplicate_or_negative_amounts(sdk, coins):
+    client = demo_client()
+    client.private.get_wallet_balance.return_value = ok({"list": [{"coin": coins}]})
+    with pytest.raises(ExchangeError):
+        client.balances()
+
+
+def test_direct_market_call_on_factory_client_cannot_skip_risk(sdk):
+    client = demo_client()
+    with pytest.raises(PermissionError):
+        client.place_market("Buy", D(6), "unapproved", D(5), before_post=Mock())
+    client.private.place_order.assert_not_called()

@@ -230,7 +230,9 @@ def test_sdk(name, status, monkeypatch):
         with pytest.raises(RateLimitError):
             asyncio.run(coro)
     else:
-        assert asyncio.run(coro) == Reply('{"action":"BUY"}', 7, 5)
+        reply = asyncio.run(coro)
+        assert (reply.content, reply.inputs, reply.outputs) == ('{"action":"BUY"}', 7, 5)
+        assert reply.response_model == "fixture"
     assert len(calls) == 1
     assert calls[0]["max_tokens" if name == "deepseek" else "max_completion_tokens"] == 64
 

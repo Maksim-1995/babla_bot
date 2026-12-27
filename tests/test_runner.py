@@ -220,6 +220,7 @@ def test_live_refreshes_fee_before_sizing_and_timestamps_snapshot_after_submissi
     submissions = []
 
     class LiveMarket(PublicMarket):
+        mode = "live"
         fee_calls = 0
         time_calls = 0
 
@@ -232,9 +233,11 @@ def test_live_refreshes_fee_before_sizing_and_timestamps_snapshot_after_submissi
             return self.now + self.time_calls * 100
 
     class FakeExecutor:
-        def __init__(self, client, storage, slippage_bps, *, fee_rate, instrument):
+        def __init__(self, client, storage, slippage_bps, *, fee_rate, instrument, settings=None, _factory=None):
             self.fee_rate = fee_rate
             self.instrument = instrument
+            self.settings = settings
+            self.guard = None
 
         def recover(self):
             pass
@@ -248,7 +251,17 @@ def test_live_refreshes_fee_before_sizing_and_timestamps_snapshot_after_submissi
 
     monkeypatch.setattr("babla_bot.execution.Executor", FakeExecutor)
     monkeypatch.setattr("babla_bot.runner.signal", lambda *args: "buy")
-    settings = replace(Settings(), mode="live", data_dir=tmp_path, api_key="fake-key", api_secret="fake-secret")
+    from babla_bot.config import LIVE_CONFIRMATION, RISK_ENV
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("BOT_INITIAL_CAPITAL_USDT", "10")
+    monkeypatch.setenv("BOT_LIVE_CONFIRM", LIVE_CONFIRMATION)
+    monkeypatch.setenv("BYBIT_LIVE_API_KEY", "fake-key")
+    monkeypatch.setenv("BYBIT_LIVE_API_SECRET", "fake-secret")
+    for field, name in RISK_ENV.items():
+        monkeypatch.setenv(name, str(getattr(Settings(), field)))
+    settings = Settings.from_env("live", live_confirmed=True)
     public = LiveMarket()
     run(settings, once=True, client=public)
     assert len(submissions) == 1
@@ -292,3 +305,271 @@ def test_final_report_keeps_confirmed_fill_if_following_server_time_request_fail
     assert report["trade_count"] == 1
     assert any("новый рыночный снимок не подтверждён" in note for note in report["notes"])
     store.close()
+
+
+@pytest.mark.parametrize("event", [
+    "stop_balance", "stop_filters", "stop_quote", "stop_clock", "stop_before_sdk",
+    "slow_filters", "slow_before_sdk", "stale_quote", "new_hour", "spread", "filters", "valid",
+])
+def test_private_final_guard_posts_only_valid_intent(tmp_path, monkeypatch, event):
+    from unittest.mock import Mock
+
+    from babla_bot import runner
+    from babla_bot.exchange import BybitClient
+
+    def stop():
+        os_signal.getsignal(os_signal.SIGTERM)(os_signal.SIGTERM, None)
+
+    class Market(PublicMarket, BybitClient):
+        mode = "demo"
+        private = Mock()
+        elapsed = 0
+
+        def open_orders(self):
+            return []
+
+        def balances(self):
+            self.calls.append("balance")
+            if event == "stop_balance" and self.calls.count("balance") == 2:
+                stop()
+            return {"BTC": D(0), "USDT": D(10)}
+
+        def get_instrument(self):
+            instrument = super().get_instrument()
+            if self.calls.count("get_instrument") == 3:
+                if event == "stop_filters":
+                    stop()
+                if event == "slow_filters":
+                    self.now += 16_000
+                if event == "filters":
+                    return replace(instrument, min_notional=D(12))
+            return instrument
+
+        def get_quote(self):
+            quote = super().get_quote()
+            if self.calls.count("get_instrument") == 3:
+                if event == "stop_quote":
+                    stop()
+                if event == "spread":
+                    return replace(quote, ask=self.bid * D("1.01"))
+                if event == "stale_quote":
+                    return replace(quote, timestamp=self.now - 15_001)
+            return quote
+
+        def server_time(self):
+            if self.calls.count("server_time") == 2:
+                if event == "stop_clock":
+                    stop()
+                if event == "new_hour":
+                    self.now += 1000
+            return super().server_time()
+
+        def _call(self, method, **kwargs):
+            assert method == "place_order"
+            assert self.calls[-3:] == ["get_instrument", "get_quote", "server_time"]
+            if event == "stop_before_sdk":
+                stop()
+            if event == "slow_before_sdk":
+                self.elapsed += 16
+                self.now += 16_000
+            return super()._call(method, **kwargs)
+
+        def find_order(self, link):
+            params = self.private.place_order.call_args.kwargs
+            return dict(params, orderId="id", orderStatus="New", cumExecQty="0", cumExecValue="0")
+
+        def fills(self, link):
+            return []
+
+    market = Market(now=NOW // HOUR_MS * HOUR_MS + HOUR_MS - 500 if event == "new_hour" else NOW)
+    market.private.place_order.side_effect = lambda **params: {
+        "retCode": 0, "result": {"orderId": "id", "orderLinkId": params["orderLinkId"]}}
+    monkeypatch.setattr(runner.time, "time", lambda: market.now / 1000)
+    monkeypatch.setattr(runner.time, "monotonic", lambda: market.elapsed)
+    monkeypatch.setattr(runner, "signal", lambda *args: "buy")
+    sizes = []
+    original = runner.size_buy
+
+    def track_size(state, price, instrument, *args):
+        sizes.append(instrument.min_notional)
+        return original(state, price, instrument, *args)
+
+    monkeypatch.setattr(runner, "size_buy", track_size)
+    settings = Settings(mode="demo", data_dir=tmp_path, api_key="dummy", api_secret="dummy")
+    run(settings, once=True, client=market)
+    if event == "filters":
+        assert sizes == [D(1), D(12)]
+    db = Storage(tmp_path / "demo.sqlite3", "demo", D(10))
+    try:
+        if event == "valid":
+            market.private.place_order.assert_called_once()
+            params = market.private.place_order.call_args.kwargs
+            assert "before_post" not in params
+            assert db.pending_orders()[0]["link"] == params["orderLinkId"]
+            assert db.pending_orders()[0]["status"] == "New"
+            assert db.portfolio().btc == 0
+            return
+        market.private.place_order.assert_not_called()
+        assert [row["status"] for row in db.orders()] == ["Cancelled"]
+        assert not db.pending_orders() and db.portfolio().cash == D(10)
+    finally:
+        db.close()
+
+
+def test_watchdog_warns_once_per_interruption_and_rearms():
+    from babla_bot.runner import ProtectionWatchdog
+
+    messages = []
+    watchdog = ProtectionWatchdog(5, notify=messages.append, clock=lambda: 0)
+    assert watchdog.check(5)
+    assert not watchdog.check(6)
+    watchdog.check(8)
+    assert len(messages) == 1
+    watchdog.touch(9)
+    assert not watchdog.check(15)
+    assert len(messages) == 2
+
+
+def test_outage_restart_blocks_entries_until_verified_ack(tmp_path, fixed_clock, monkeypatch, capsys):
+    from babla_bot.exchange import ExchangeError
+
+    class Offline(PublicMarket):
+        def get_quote(self):
+            raise ExchangeError("потеря связи")
+
+    settings = Settings(data_dir=tmp_path)
+    monkeypatch.setattr("babla_bot.runner.signal", lambda *args: "buy")
+    with pytest.raises(ExchangeError):
+        run(settings, once=True, client=Offline(), resume_entries=True)
+    assert "Контроль позиции прерван" in capsys.readouterr().out
+    run(settings, once=True, client=PublicMarket())
+    db = Storage(tmp_path / "paper.sqlite3", "paper", 10)
+    assert db.get_meta("block_entries") == "1"
+    assert db.get_meta("halt_reason") == "потеря связи"
+    assert not db.orders()
+    assert db.get_meta("last_poll_ts") == str(NOW)
+    db.close()
+    run(replace(settings, block_entries=True), once=True, client=PublicMarket(), resume_entries=True)
+    db = Storage(tmp_path / "paper.sqlite3", "paper", 10)
+    assert db.get_meta("block_entries") == "1"
+    db.close()
+    run(settings, once=True, client=PublicMarket(), resume_entries=True)
+    db = Storage(tmp_path / "paper.sqlite3", "paper", 10)
+    assert db.get_meta("block_entries") == "0"
+    assert not db.get_meta("halt_reason")
+    assert not db.orders()
+    db.close()
+
+
+@pytest.mark.parametrize("sig", [os_signal.SIGINT, os_signal.SIGTERM])
+def test_shutdown_warns_and_keeps_stop_intent_after_price_recovers(
+        tmp_path, fixed_clock, monkeypatch, capsys, sig):
+    class StoppingMarket(PublicMarket):
+        def get_instrument(self):
+            result = super().get_instrument()
+            if self.calls.count("get_instrument") == 2:
+                os_signal.getsignal(sig)(sig, None)
+            return result
+
+    db = Storage(tmp_path / "paper.sqlite3", "paper", 10)
+    db.reserve_order("own", "Buy", D(8), NOW - 1000)
+    db.apply_fill(Fill("first", "own", "Buy", D(".00008"), D(100000),
+                       D(".00000008"), "BTC", NOW - 1000))
+    db.update_order("own", "Filled")
+    db.set_meta("last_poll_ts", NOW - 180000)
+    db.close()
+    settings = Settings(data_dir=tmp_path, block_entries=True)
+    monkeypatch.setattr("babla_bot.runner.signal", lambda *args: "hold")
+    previous = os_signal.getsignal(sig)
+    run(settings, once=True, client=StoppingMarket(bid="97000", ask="97001"))
+    assert os_signal.getsignal(sig) == previous
+    out = capsys.readouterr().out
+    assert "без контроля" in out and "программный стоп не работает" in out
+    db = Storage(tmp_path / "paper.sqlite3", "paper", 10)
+    assert db.get_meta("exit_pending") == "1"
+    assert not db.get_meta("block_entries")
+    assert not db.get_meta("halt_reason")
+    assert len(db.orders()) == 1
+    db.halt("ручная сверка")
+    db.close()
+    run(settings, once=True, client=PublicMarket(bid="102000", ask="102001"))
+    db = Storage(tmp_path / "paper.sqlite3", "paper", 10)
+    assert [row["side"] for row in db.orders()] == ["Buy", "Sell"]
+    assert db.get_meta("block_entries") == "1"
+    assert db.get_meta("halt_reason") == "ручная сверка"
+    db.close()
+
+
+def test_gap_below_minimum_retains_exit_until_sellable(tmp_path, fixed_clock, monkeypatch):
+    db = Storage(tmp_path / "paper.sqlite3", "paper", 10)
+    db.reserve_order("partial", "Buy", D(6), NOW - 1000)
+    db.apply_fill(Fill("first", "partial", "Buy", D(".000011"), D(100000),
+                       D(".00000001"), "BTC", NOW - 1000))
+    db.update_order("partial", "PartiallyFilledCanceled")
+    db.halt("ручная сверка")
+    db.close()
+    settings = Settings(data_dir=tmp_path)
+    monkeypatch.setattr("babla_bot.runner.signal", lambda *args: "buy")
+    run(settings, once=True, client=PublicMarket(bid="80000", ask="80001"), resume_entries=True)
+    db = Storage(tmp_path / "paper.sqlite3", "paper", 10)
+    assert db.get_meta("exit_pending") == "1"
+    assert db.get_meta("block_entries") == "1"
+    assert "сверк" in db.get_meta("dust_warning")
+    assert len(db.orders()) == 1
+    db.close()
+    run(settings, once=True, client=PublicMarket(bid="105000", ask="105001"))
+    db = Storage(tmp_path / "paper.sqlite3", "paper", 10)
+    assert [row["side"] for row in db.orders()] == ["Buy", "Sell"]
+    db.close()
+
+
+def test_demo_unknown_order_prevents_even_stop_and_manual_unlock(tmp_path, fixed_clock):
+    from babla_bot.execution import TradingHalt
+
+    class UnknownMarket(PublicMarket):
+        mode = "demo"
+
+        def find_order(self, link):
+            assert link == "unknown"
+            return None
+
+        def place_market(self, *args, **kwargs):
+            pytest.fail("Недопустим повторный POST")
+
+    settings = Settings(mode="demo", data_dir=tmp_path, api_key="dummy", api_secret="dummy")
+    db = Storage(tmp_path / "demo.sqlite3", "demo", 10)
+    db.reserve_order("own", "Buy", D(8), NOW - 1000)
+    db.apply_fill(Fill("first", "own", "Buy", D(".00008"), D(100000),
+                       D(".00000008"), "BTC", NOW - 1000))
+    db.update_order("own", "Filled")
+    db.reserve_order("unknown", "Sell", D(".00007"), NOW - 1)
+    db.update_order("unknown", "Unknown")
+    db.set_meta("exit_pending", "1")
+    db.close()
+    for _ in range(2):
+        with pytest.raises(TradingHalt, match="неизвестно"):
+            run(settings, once=True, client=UnknownMarket(bid="97000", ask="97001"), resume_entries=True)
+    db = Storage(tmp_path / "demo.sqlite3", "demo", 10)
+    assert db.get_meta("block_entries") == "1"
+    assert db.get_meta("exit_pending") == "1"
+    assert len(db.orders()) == 2
+    assert db.pending_orders()[0]["link"] == "unknown"
+    db.close()
+
+
+def test_manual_resume_poll_only_reconciles_and_does_not_buy(tmp_path, fixed_clock, monkeypatch):
+    db = Storage(tmp_path / "paper.sqlite3", "paper", 10)
+    db.halt("пауза")
+    db.close()
+    monkeypatch.setattr("babla_bot.runner.signal", lambda *args: "buy")
+    settings = Settings(data_dir=tmp_path)
+    run(settings, once=True, resume_entries=True, client=PublicMarket())
+    db = Storage(tmp_path / "paper.sqlite3", "paper", 10)
+    assert db.get_meta("block_entries") == "0"
+    assert not db.orders()
+    db.close()
+    monkeypatch.setattr("babla_bot.runner.time.time", lambda: (NOW + HOUR_MS) / 1000)
+    run(settings, once=True, client=PublicMarket(now=NOW + HOUR_MS))
+    db = Storage(tmp_path / "paper.sqlite3", "paper", 10)
+    assert [row["side"] for row in db.orders()] == ["Buy"]
+    db.close()

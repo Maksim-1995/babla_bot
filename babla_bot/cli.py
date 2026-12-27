@@ -21,6 +21,8 @@ def parser():
         command = sub.add_parser(mode, help=f"Запуск режима {mode}")
         command.add_argument("--budget", type=D, help="Начальный капитал 0..10 USDT (верхняя граница включительно)")
         command.add_argument("--once", action="store_true", help="Одна итерация с восстановлением состояния")
+        command.add_argument("--resume-entries", action="store_true",
+                             help="Снять аварийный запрет покупок после ручной и автоматической сверки")
         command.add_argument("--iterations", type=int, help="Число итераций")
         if mode == "live":
             command.add_argument("--confirm-live", action="store_true", help="Явное разрешение реальных ордеров")
@@ -87,7 +89,8 @@ def main(argv=None):
             if getattr(args, "iterations", None) is not None and args.iterations < 1:
                 raise ValueError("--iterations должен быть положительным")
             settings = Settings.from_env(command, live_confirmed=getattr(args, "confirm_live", False), budget=getattr(args, "budget", None))
-            run(settings, once=getattr(args, "once", False), max_iterations=getattr(args, "iterations", None))
+            run(settings, once=getattr(args, "once", False), max_iterations=getattr(args, "iterations", None),
+                resume_entries=args.resume_entries)
         elif command == "download":
             _download(args)
         elif command == "instrument":

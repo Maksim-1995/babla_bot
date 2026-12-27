@@ -230,3 +230,105 @@ def test_ema_arithmetic_uses_decimal():
 def test_invalid_quote_cannot_be_used_for_risk_assessment(bid, ask):
     with pytest.raises(ValueError, match="bid/ask"):
         _ = Quote(D(bid), D(ask), 0).spread_bps
+
+
+def test_stop_below_minimum_rejects_valid_entry_without_increasing_capital():
+    settings = replace(Settings(), initial_capital=D("5.10"), max_position_usdt=D("5.10"))
+    instrument = Instrument(D(5), D(".000001"), D(".1"), quote_step=D(".0000001"))
+    with pytest.raises(RiskRejected, match="стопу"):
+        size_buy(Portfolio(cash=D("5.10")), D(50000), instrument, settings)
+
+
+def test_combined_stop_includes_dust_cost_and_quantity():
+    from babla_bot.risk import check_buy_exit
+
+    instrument = Instrument(D(5), D(".000001"), D(".1"))
+    args = D("5.1"), D(50000), instrument, Settings(), D(0)
+    with pytest.raises(RiskRejected, match="стопу"):
+        check_buy_exit(*args, Portfolio(cash=D(10)))
+    check_buy_exit(*args, Portfolio(cash=D(9), btc=D(".000002"), cost_basis=D(".10")))
+    with pytest.raises(RiskRejected, match="стопу"):
+        check_buy_exit(*args, Portfolio(cash=D(9), btc=D(".000002"), cost_basis=D(".01")))
+
+
+def test_live_flags_alone_cannot_authorize_default_limits(clean_env, tmp_path):
+    from babla_bot.execution import validate_private_settings
+    from babla_bot.runner import run
+
+    settings = replace(Settings(), mode="live", api_key="fake", api_secret="fake-secret",
+                       data_dir=tmp_path, live_confirmed=True, limits_confirmed=True)
+    with pytest.raises(PermissionError):
+        validate_private_settings(settings)
+    with pytest.raises(PermissionError):
+        run(settings, once=True)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("mode", ["demo", "live"])
+def test_direct_private_construction_fails_before_sdk(clean_env, mode, monkeypatch):
+    from unittest.mock import Mock
+    from babla_bot.exchange import BybitClient
+    from babla_bot.execution import Executor, PaperExecutor
+    from babla_bot.storage import Storage
+
+    sdk = Mock()
+    monkeypatch.setattr("pybit.unified_trading.HTTP", sdk)
+    with pytest.raises(PermissionError):
+        BybitClient(mode, "fake", "secret", live_confirmed=True)
+    sdk.assert_not_called()
+    storage = Storage(":memory:", mode, D(10))
+    try:
+        with pytest.raises(PermissionError):
+            Executor(Mock(), storage, D(5))
+        with pytest.raises(PermissionError):
+            PaperExecutor(storage, D(".001"), D(5))
+    finally:
+        storage.close()
+
+
+def test_only_explicit_live_configuration_survives_private_gate(clean_env):
+    from babla_bot.execution import validate_private_settings
+
+    live_env(clean_env)
+    settings = Settings.from_env("live", live_confirmed=True)
+    assert validate_private_settings(settings) is settings
+    with pytest.raises(PermissionError):
+        validate_private_settings(replace(settings, max_trades_per_day=100))
+    clean_env.setenv("BYBIT_DEMO_API_KEY", settings.api_key)
+    with pytest.raises(ValueError, match="разных"):
+        Settings.from_env("live", live_confirmed=True)
+
+
+@pytest.mark.parametrize("field", ["BOT_INITIAL_CAPITAL_USDT", *RISK_ENV.values()])
+def test_missing_single_live_limit_denies_launch(clean_env, field):
+    live_env(clean_env)
+    clean_env.delenv(field)
+    with pytest.raises(ValueError, match=field):
+        Settings.from_env("live", live_confirmed=True)
+
+
+def test_stop_rounds_quote_and_reserves_sell_fee_before_minimum():
+    from babla_bot.risk import sell_quantity
+
+    instrument = Instrument(D("5.005"), D(".000001"), D(".1"), quote_step=D(".01"))
+    assert sell_quantity(D(".0001001"), D("50050"), instrument, D(".001")) is None
+    assert sell_quantity(D(".0001001"), D("50100"), instrument, D(".001")) == D(".000100")
+    assert sell_quantity(D(".0001000"), D("50100"), instrument, D(".001")) is None
+
+
+def test_cli_resume_does_not_confirm_live_or_change_mode(clean_env, monkeypatch):
+    from babla_bot.cli import main
+
+    seen = []
+    monkeypatch.setattr("babla_bot.runner.run", lambda settings, **kw: seen.append((settings.mode, kw)))
+    live_env(clean_env)
+    assert main(["live", "--resume-entries"]) == 2
+    assert not seen
+    assert main(["paper", "--resume-entries", "--once"]) == 0
+    assert seen == [("paper", {"once": True, "max_iterations": None, "resume_entries": True})]
+
+
+def test_invalid_operator_block_flag_fails_closed(clean_env):
+    clean_env.setenv("BOT_BLOCK_ENTRIES", "treu")
+    with pytest.raises(ValueError, match="BOT_BLOCK_ENTRIES"):
+        Settings.from_env("paper")

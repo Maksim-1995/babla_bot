@@ -44,9 +44,15 @@ class Settings:
     subscription_usdt_per_unit: Decimal | None = None
     server_cost_usdt: Decimal = ZERO
     poll_seconds: int = 30
+    watchdog_seconds: int = 60
     data_dir: Path = Path("data")
     api_key: str = field(default="", repr=False)
     api_secret: str = field(default="", repr=False)
+    live_confirmed: bool = False
+    # Set only by from_env after budget and every live limit were given explicitly.
+    limits_confirmed: bool = False
+    _explicit_live: bool = field(default=False, init=False, repr=False, compare=False)
+    block_entries: bool = False
 
     def __post_init__(self):
         decimal_fields = [name for name, value in vars(self).items() if isinstance(value, Decimal)]
@@ -75,6 +81,8 @@ class Settings:
             raise ValueError("slow EMA должна быть меньше 1000 свечей")
         if self.poll_seconds < 5:
             raise ValueError("Интервал опроса должен быть не меньше 5 секунд")
+        if self.watchdog_seconds < 1:
+            raise ValueError("Интервал watchdog должен быть положительным")
         if min(self.simulation_spread_bps, self.subscription_cost, self.server_cost_usdt) < ZERO:
             raise ValueError("Издержки не могут быть отрицательными")
         if self.subscription_usdt_per_unit is not None and self.subscription_usdt_per_unit <= ZERO:
@@ -90,9 +98,10 @@ class Settings:
             missing = [name for name in required if not os.getenv(name, "").strip()]
             if missing:
                 raise ValueError("Live требует явных параметров: " + ", ".join(missing))
-            if not live_confirmed or os.getenv("BOT_LIVE_CONFIRM") != LIVE_CONFIRMATION:
+            if live_confirmed is not True or os.getenv("BOT_LIVE_CONFIRM") != LIVE_CONFIRMATION:
                 raise ValueError("Live требует --confirm-live и BOT_LIVE_CONFIRM=I_UNDERSTAND_REAL_MONEY")
-        kwargs = {"mode": mode}
+        kwargs = {"mode": mode, "live_confirmed": bool(mode == "live" and live_confirmed),
+                  "limits_confirmed": mode == "live"}
         for name, env in RISK_ENV.items():
             if os.getenv(env, "").strip():
                 kwargs[name] = int(os.environ[env]) if name == "max_trades_per_day" else D(os.environ[env])
@@ -114,15 +123,28 @@ class Settings:
         for name, env in decimal_envs.items():
             if os.getenv(env, "").strip():
                 kwargs[name] = D(os.environ[env])
-        for name, env in {"fast_ema": "BOT_FAST_EMA", "slow_ema": "BOT_SLOW_EMA", "poll_seconds": "BOT_POLL_SECONDS"}.items():
+        for name, env in {"fast_ema": "BOT_FAST_EMA", "slow_ema": "BOT_SLOW_EMA",
+                          "poll_seconds": "BOT_POLL_SECONDS",
+                          "watchdog_seconds": "BOT_WATCHDOG_SECONDS"}.items():
             if os.getenv(env, "").strip():
                 kwargs[name] = int(os.environ[env])
         kwargs["subscription_currency"] = os.getenv("SUBSCRIPTION_CURRENCY") or "USD"
         kwargs["data_dir"] = Path(os.getenv("BOT_DATA_DIR") or "data")
+        block = os.getenv("BOT_BLOCK_ENTRIES", "").strip().lower()
+        if block not in {"", "0", "false", "no", "off", "1", "true", "yes", "on"}:
+            raise ValueError("Некорректный BOT_BLOCK_ENTRIES")
+        kwargs["block_entries"] = block in {"1", "true", "yes", "on"}
         if mode in {"demo", "live"}:
             prefix = "BYBIT_DEMO" if mode == "demo" else "BYBIT_LIVE"
             kwargs["api_key"] = os.getenv(f"{prefix}_API_KEY", "")
             kwargs["api_secret"] = os.getenv(f"{prefix}_API_SECRET", "")
             if not kwargs["api_key"] or not kwargs["api_secret"]:
                 raise ValueError(f"Нужны локальные {prefix}_API_KEY и {prefix}_API_SECRET")
-        return cls(**kwargs)
+            other = "BYBIT_LIVE" if mode == "demo" else "BYBIT_DEMO"
+            if kwargs["api_key"] == os.getenv(f"{other}_API_KEY"):
+                raise ValueError("Demo и Live требуют разных API-ключей")
+        settings = cls(**kwargs)
+        # init=False deliberately invalidates authorisation on dataclasses.replace.
+        if mode == "live":
+            object.__setattr__(settings, "_explicit_live", True)
+        return settings

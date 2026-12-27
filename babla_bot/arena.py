@@ -1,7 +1,9 @@
 """One shared hourly snapshot, two isolated paper ledgers."""
 import asyncio
+import hashlib
 import json
 import os
+import sqlite3
 import re
 import signal
 import time
@@ -14,8 +16,11 @@ from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 
-from .arena_ai import (MOZG_EFFORTS, MOZG_MODEL_PROFILES, PROMPT, VERSION,
-                       Provider, Stub, mozg_request, validate)
+from .arena_ai import (APPROVED_MODELS, CONTEXT_SCHEMA_VERSION, MOZG_EFFORTS,
+                       MOZG_MODEL_PROFILES, PROMPT, PROMPT_SHA256, VERSION,
+                       Provider, Stub, code_revision, mozg_request,
+                       response_model_approved, validate, validate_context,
+                       validate_endpoint, validate_model)
 from .config import Settings
 from .exchange import BybitClient
 from .execution import PaperExecutor, _link
@@ -84,6 +89,9 @@ class Config:
         self.mode = (text(env.get("ARENA_PROVIDER_MODE")) or "stub").lower()
         if self.mode not in {"stub", "real"}:
             raise ValueError("ARENA_PROVIDER_MODE должен быть stub или real")
+        raw_disabled = text(env.get("ARENA_DISABLE_AGENT") or env.get("ARENA_DISABLED_AGENTS"))
+        self.disabled_agents = {item.strip().lower() for item in raw_disabled.split(",") if item.strip()}
+        self.block_entries = text(env.get("ARENA_BLOCK_ENTRIES")).lower() in {"1", "true", "yes", "on"}
         raw_experiment = text(env.get("ARENA_EXPERIMENT_ID"))
         self.experiment = raw_experiment or "trial1"
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", self.experiment):
@@ -146,10 +154,8 @@ class Config:
             if model.startswith("stub-"):
                 raise ValueError("Модель настоящего провайдера не может начинаться с stub-")
             url = text(env.get(prefix + "_BASE_URL")).rstrip("/")
-            parsed = urlsplit(url)
-            if (parsed.scheme != "https" or parsed.username or parsed.password
-                    or parsed.query or parsed.fragment or url not in allowed):
-                raise ValueError(f"Неподтверждённый endpoint для {prefix}: разрешены только официальные")
+            validate_endpoint(provider, url)
+            validate_model(provider, model)
             upper = name.upper()
             monthly = None
             prices = {"INPUT_USD_PER_M": None, "OUTPUT_USD_PER_M": None,
