@@ -8,6 +8,11 @@ __pycache__/
 *.sqlite*
 *.db*
 *.lock
+*.log
+*.key
+*.pem
+*.tmp
+tmp/
 data/
 reports/
 *.egg-info/

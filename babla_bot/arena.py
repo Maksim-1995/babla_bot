@@ -6,13 +6,15 @@ import re
 import signal
 import time
 from contextlib import ExitStack
-from dataclasses import astuple
+from dataclasses import astuple, dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 
-from .arena_ai import PROMPT, VERSION, Stub, validate
+from .arena_ai import PROMPT, VERSION, Provider, Stub, validate
 from .config import Settings
 from .exchange import BybitClient
 from .execution import PaperExecutor, _link
@@ -22,37 +24,185 @@ from .risk import size_buy, update_day, RiskRejected
 from .runner import validate_market
 from .storage import ProcessLock, Storage
 
+PAID_CONFIRMATION = "I_UNDERSTAND_PAID_LLM_CALLS"
+PROVIDER_SPECS = {
+    "gpt": ("openai", "OPENAI", {"https://api.openai.com/v1"}),
+    "deepseek": ("deepseek", "DEEPSEEK",
+                 {"https://api.deepseek.com", "https://api.deepseek.com/v1"}),
+}
+REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+
 
 def encode(value):
     return json.dumps(value, default=str, separators=(",", ":"))
 
 
+@dataclass(frozen=True)
+class RealAgentConfig:
+    provider: str
+    model: str
+    daily: int
+    monthly: Decimal
+    tokens: int
+    input: Decimal
+    output: Decimal
+    cached: Decimal
+    rate: Decimal
+
+
 class Config:
     def __init__(self, env):
-        def get(key, default):
-            return env.get("ARENA_" + key, default)
+        def get(key, default=None):
+            value = env.get("ARENA_" + key)
+            return default if value is None else value
 
-        self.experiment = get("EXPERIMENT_ID", "trial1")
+        def text(value):
+            return "" if value is None else str(value).strip()
+
+        def dec(key, default):
+            raw = env.get("ARENA_" + key)
+            if raw is None or str(raw).strip() == "":
+                value = default if isinstance(default, Decimal) else D(default)
+            else:
+                try:
+                    value = D(str(raw).strip())
+                except Exception:
+                    raise ValueError("Некорректный параметр ARENA_" + key) from None
+            if not value.is_finite():
+                raise ValueError("Параметр ARENA_" + key + " должен быть конечным")
+            return value
+
+        def integer(key, default):
+            raw = env.get("ARENA_" + key)
+            if raw is None or str(raw).strip() == "":
+                return default
+            try:
+                return int(str(raw).strip())
+            except Exception:
+                raise ValueError("Некорректный параметр ARENA_" + key) from None
+
+        self.mode = (text(env.get("ARENA_PROVIDER_MODE")) or "stub").lower()
+        if self.mode not in {"stub", "real"}:
+            raise ValueError("ARENA_PROVIDER_MODE должен быть stub или real")
+        raw_experiment = text(env.get("ARENA_EXPERIMENT_ID"))
+        self.experiment = raw_experiment or "trial1"
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", self.experiment):
             raise ValueError("Некорректный experiment_id")
-        capital = D(get("INITIAL_BALANCE", 10))
+        capital = dec("INITIAL_BALANCE", 10)
         self.settings = Settings(initial_capital=capital, max_position_usdt=min(capital, D("9.50")))
-        self.count = int(get("CANDLES", 24))
-        self.timeout = float(D(get("TIMEOUT_SECONDS", 12)))
-        self.tokens = int(get("MAX_OUTPUT_TOKENS", 64))
-        self.daily = int(get("DAILY_REQUESTS", 24))
-        self.monthly = D(get("STUB_MONTHLY_USDT", 1))
-        self.input = D(get("STUB_INPUT_PER_M", 1))
-        self.output = D(get("STUB_OUTPUT_PER_M", 2))
-        if (int(get("INTERVAL_SECONDS", 3600)) != 3600 or not 1 <= self.count <= 999
+        self.count = integer("CANDLES", 24)
+        self.timeout = float(dec("TIMEOUT_SECONDS", 12))
+        self.tokens = integer("MAX_OUTPUT_TOKENS", 64)
+        self.daily = integer("DAILY_REQUESTS", 24)
+        self.monthly = dec("STUB_MONTHLY_USDT", 1)
+        self.input = dec("STUB_INPUT_PER_M", 1)
+        self.output = dec("STUB_OUTPUT_PER_M", 2)
+        if (integer("INTERVAL_SECONDS", 3600) != 3600 or not 1 <= self.count <= 999
                 or not 0 < self.timeout <= 60 or self.tokens < 20 or self.daily < 0
                 or self.monthly < 0 or min(self.input, self.output) <= 0):
             raise ValueError("Проверьте параметры Arena")
-        self.providers = {name: Stub(get(name.upper() + "_ACTION", action))
-                          for name, action in (("gpt", "BUY"), ("deepseek", "HOLD"))}
+        self.real = {}
+        self.providers = {}
+        if self.mode == "stub":
+            self.providers = {name: Stub(get(name.upper() + "_ACTION", action))
+                              for name, action in (("gpt", "BUY"), ("deepseek", "HOLD"))}
+            return
+
+        if text(env.get("ARENA_CONFIRM_PAID_LLM")) != PAID_CONFIRMATION:
+            raise ValueError("Для real требуется ARENA_CONFIRM_PAID_LLM=" + PAID_CONFIRMATION)
+        if not raw_experiment or raw_experiment == "trial1":
+            raise ValueError("Для настоящих LLM задайте новый ARENA_EXPERIMENT_ID (не trial1)")
+        missing = []
+        if not text(env.get("ARENA_USD_USDT_RATE")):
+            missing.append("ARENA_USD_USDT_RATE")
+        for name, (provider, prefix, allowed) in PROVIDER_SPECS.items():
+            for key in (prefix + "_API_KEY", prefix + "_MODEL", prefix + "_BASE_URL"):
+                if not text(env.get(key)):
+                    missing.append(key)
+            for suffix in ("INPUT_USD_PER_M", "OUTPUT_USD_PER_M",
+                           "CACHED_INPUT_USD_PER_M", "MONTHLY_USDT", "DAILY_REQUESTS"):
+                if not text(env.get("ARENA_" + name.upper() + "_" + suffix)):
+                    missing.append("ARENA_" + name.upper() + "_" + suffix)
+        if missing:
+            raise ValueError("Для real требуются параметры: " + ", ".join(missing))
+
+        rate = dec("USD_USDT_RATE", None)
+        if rate <= ZERO:
+            raise ValueError("ARENA_USD_USDT_RATE должен быть положительным")
+        for name, (provider, prefix, allowed) in PROVIDER_SPECS.items():
+            key = text(env.get(prefix + "_API_KEY"))
+            model = text(env.get(prefix + "_MODEL"))
+            if model.startswith("stub-"):
+                raise ValueError("Модель настоящего провайдера не может начинаться с stub-")
+            url = text(env.get(prefix + "_BASE_URL")).rstrip("/")
+            parsed = urlsplit(url)
+            if (parsed.scheme != "https" or parsed.username or parsed.password
+                    or parsed.query or parsed.fragment or url not in allowed):
+                raise ValueError(f"Неподтверждённый endpoint для {prefix}: разрешены только официальные")
+            upper = name.upper()
+            prices = {}
+            for suffix, positive in (("INPUT_USD_PER_M", True),
+                                     ("OUTPUT_USD_PER_M", True),
+                                     ("CACHED_INPUT_USD_PER_M", False)):
+                value = dec(upper + "_" + suffix, None)
+                if value < ZERO or (positive and value <= ZERO):
+                    raise ValueError("Некорректный тариф ARENA_" + upper + "_" + suffix)
+                prices[suffix] = value
+            monthly = dec(upper + "_MONTHLY_USDT", None)
+            if monthly <= ZERO:
+                raise ValueError("Лимит ARENA_" + upper + "_MONTHLY_USDT должен быть положительным")
+            daily = integer(upper + "_DAILY_REQUESTS", 0)
+            if daily < 1:
+                raise ValueError("Лимит ARENA_" + upper + "_DAILY_REQUESTS должен быть положительным")
+            tokens = integer(upper + "_MAX_OUTPUT_TOKENS", self.tokens)
+            if tokens < 20:
+                raise ValueError("ARENA_" + upper + "_MAX_OUTPUT_TOKENS должен быть не меньше 20")
+            effort = text(env.get("ARENA_" + upper + "_REASONING_EFFORT")).lower() or None
+            if effort and effort not in REASONING_EFFORTS:
+                raise ValueError("Некорректный reasoning_effort для " + upper)
+            thinking = "disabled"
+            if provider == "deepseek":
+                thinking = (text(env.get("ARENA_DEEPSEEK_THINKING")) or "disabled").lower()
+                if thinking not in {"enabled", "disabled"}:
+                    raise ValueError("ARENA_DEEPSEEK_THINKING должен быть enabled или disabled")
+            self.providers[name] = Provider(
+                provider, model, url, key, timeout=self.timeout, tokens=tokens,
+                thinking=thinking, reasoning_effort=effort, allow_network=True)
+            self.real[name] = RealAgentConfig(
+                provider=provider, model=model, daily=daily, monthly=monthly,
+                tokens=tokens, input=prices["INPUT_USD_PER_M"],
+                output=prices["OUTPUT_USD_PER_M"],
+                cached=prices["CACHED_INPUT_USD_PER_M"], rate=rate)
 
     def cost(self, inputs, outputs):
         return (inputs * self.input + outputs * self.output) / 1_000_000
+
+    def max_cost(self, name, context):
+        if self.mode == "stub":
+            return self.cost(len(PROMPT) + len(context), self.tokens)
+        ac = self.real[name]
+        # UTF-8 byte count is a conservative token upper bound for this ASCII JSON.
+        max_input = len((PROMPT + context).encode("utf-8")) + 64
+        rate = max(ac.input, ac.cached)
+        return (max_input * rate + ac.tokens * ac.output) / 1_000_000 * ac.rate
+
+    def cost_for(self, name, inputs, outputs, cached):
+        if self.mode == "stub":
+            return self.cost(inputs, outputs)
+        ac = self.real[name]
+        # Missing cache breakdown is charged at the full input tariff (upper bound).
+        cached_tokens = 0 if cached is None else cached
+        return ((inputs - cached_tokens) * ac.input + cached_tokens * ac.cached
+                + outputs * ac.output) / 1_000_000 * ac.rate
+
+    def tariff(self, name):
+        if self.mode == "stub":
+            return encode(dict(source="stub", unit="USDT/1M", input=self.input,
+                               output=self.output))
+        ac = self.real[name]
+        return encode(dict(source=ac.provider, unit="USD/1M", currency="USD",
+                           input=ac.input, output=ac.output, cached_input=ac.cached,
+                           usd_usdt_rate=ac.rate))
 
 
 class Recording:
@@ -81,8 +231,12 @@ class Agent:
         self.cfg, self.name = cfg, name
         self.s = cfg.settings
         self.provider = cfg.providers[name]
-        self.model = "stub-" + self.provider.action
-        validate(encode({"action": self.provider.action}))
+        self.acfg = cfg.real.get(name) if cfg.mode == "real" else None
+        if self.acfg is None:
+            self.model = "stub-" + self.provider.action
+            validate(encode({"action": self.provider.action}))
+        else:
+            self.model = self.acfg.model
         source = "public" if public else "recording"
         path = Path("data/arena") / cfg.experiment / source / name / "paper.sqlite3"
         if path.resolve() != path.absolute() or (path.exists() and path.stat().st_nlink != 1):
@@ -97,10 +251,16 @@ class Agent:
             raise ValueError("Неизвестная БД")
         self.db.bind_identity(encode([cfg.experiment, source, name, self.model, VERSION, cfg.count]))
         self.sql = self.db.conn
-        self.sql.execute("""CREATE TABLE IF NOT EXISTS decisions(
-            experiment TEXT, agent TEXT, candle INTEGER, day TEXT, context TEXT,
-            version TEXT, tariff TEXT, requested INTEGER, inputs INTEGER, outputs INTEGER,
-            cost TEXT, action TEXT, reason TEXT, link TEXT, PRIMARY KEY(experiment,agent,candle))""")
+        with self.sql:
+            self.sql.execute("""CREATE TABLE IF NOT EXISTS decisions(
+                experiment TEXT, agent TEXT, candle INTEGER, day TEXT, context TEXT,
+                version TEXT, tariff TEXT, requested INTEGER, inputs INTEGER, outputs INTEGER,
+                cached INTEGER, reasoning INTEGER, cost TEXT, action TEXT, reason TEXT,
+                link TEXT, PRIMARY KEY(experiment,agent,candle))""")
+            columns = {row["name"] for row in self.sql.execute("PRAGMA table_info(decisions)")}
+            for column in ("cached", "reasoning"):
+                if column not in columns:
+                    self.sql.execute(f"ALTER TABLE decisions ADD COLUMN {column} INTEGER")
         self.executor = PaperExecutor(self.db, self.s.fee_rate, self.s.max_slippage_bps)
         self.executor.recover()
         with self.sql:
@@ -137,15 +297,17 @@ class Agent:
         day = datetime.fromtimestamp(now / 1000, timezone.utc).date().isoformat()
         rows = list(self.sql.execute("SELECT day,cost FROM decisions WHERE requested=1 "
                                      "AND day LIKE ?", (day[:7] + "%",)))
-        maximum = cfg.cost(len(PROMPT) + len(self.context), cfg.tokens)
+        maximum = cfg.max_cost(self.name, self.context)
+        daily = cfg.daily if self.acfg is None else self.acfg.daily
+        monthly = cfg.monthly if self.acfg is None else self.acfg.monthly
         reason = "pending"
-        if sum(r["day"] == day for r in rows) >= cfg.daily:
+        if sum(r["day"] == day for r in rows) >= daily:
             reason = "daily limit"
         elif any(r["cost"] is None for r in rows):
             reason = "unknown cost"
-        elif sum(D(r["cost"]) for r in rows) + maximum > cfg.monthly:
+        elif sum(D(r["cost"]) for r in rows) + maximum > monthly:
             reason = "monthly limit"
-        tariff = encode(dict(source="stub", unit="USDT/1M", input=cfg.input, output=cfg.output))
+        tariff = cfg.tariff(self.name)
         with self.sql:
             self.sql.execute("""INSERT INTO decisions
                 (experiment,agent,candle,day,context,version,tariff,requested,reason)
@@ -162,21 +324,36 @@ class Agent:
     async def ask(self):
         try:
             reply = await self.provider(self.context)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             code = getattr(exc, "status_code", None)
-            self.finish("provider:" + ("429" if code == 429 else type(exc).__name__))
+            label = (str(code) if isinstance(code, int) and 100 <= code <= 599
+                     else type(exc).__name__)
+            self.finish("provider:" + label)
             return None
         try:
             action = validate(reply.content)
         except ValueError:
             action = None
         i, o = reply.inputs, reply.outputs
+        cached = getattr(reply, "cached", None)
+        reasoning = getattr(reply, "reasoning", None)
         known = all(type(n) is int and 0 <= n < 2**63 for n in (i, o))
-        cost = str(self.cfg.cost(i, o)) if known else None
+        if known and cached is not None and (
+                type(cached) is not int or not 0 <= cached <= i):
+            known = False
+        if known and reasoning is not None and (
+                type(reasoning) is not int or not 0 <= reasoning <= o):
+            known = False
+        cost = str(self.cfg.cost_for(self.name, i, o, cached)) if known else None
         with self.sql:
-            self.sql.execute("""UPDATE decisions SET action=?,inputs=?,outputs=?,cost=?,reason=?
-                WHERE candle=?""", (action, i if known else None, o if known else None, cost,
-                                    "ready" if action else "invalid JSON/contract", self.candle))
+            self.sql.execute("""UPDATE decisions SET action=?,inputs=?,outputs=?,cached=?,
+                reasoning=?,cost=?,reason=? WHERE candle=?""",
+                (action, i if known else None, o if known else None,
+                 cached if known and type(cached) is int else None,
+                 reasoning if known and type(reasoning) is int else None,
+                 cost, "ready" if action else "invalid JSON/contract", self.candle))
         return action
 
     def trade(self, action, q, now, stop=False):
@@ -235,7 +412,10 @@ class Agent:
                   "return_pct", "max_drawdown_pct", "trade_count")
         result = {k: stats[k] for k in fields}
         result.update(provider="OpenAI" if self.name == "gpt" else "DeepSeek",
-                      model=self.model, fees_usdt=fees, stub_api_known_usdt=cost,
+                      model=self.model,
+                      provider_mode="stub" if self.acfg is None else "real",
+                      tariff_currency="USDT" if self.acfg is None else "USD",
+                      fees_usdt=fees, stub_api_known_usdt=cost, api_known_usdt=cost,
                       after_known_usdt=D(stats["net_profit_usdt"]) - cost,
                       unknown_cost_calls=sum(r["requested"] and r["cost"] is None for r in rows),
                       skipped=sum(r["reason"] not in ("Filled", "held") for r in rows),
@@ -243,7 +423,7 @@ class Agent:
                       last_reason=rows[-1]["reason"] if rows else None,
                       last_stop_rejection=self.db.get_meta("stop_rejection"),
                       usdt_hold_pnl=0)
-        for key in ("inputs", "outputs", "requested"):
+        for key in ("inputs", "outputs", "requested", "cached", "reasoning"):
             result[key] = sum(r[key] or 0 for r in rows)
         for action in ("BUY", "SELL", "HOLD"):
             result[action] = sum(r["action"] == action for r in rows)
@@ -257,7 +437,8 @@ class Agent:
 def compare(agents):
     results = {a.name: a.report() for a in agents}
     results.update(total_unknown_calls=sum(r["unknown_cost_calls"] for r in results.values()),
-                   total_stub_known_usdt=sum(r["stub_api_known_usdt"] for r in results.values()))
+                   total_stub_known_usdt=sum(r["stub_api_known_usdt"] for r in results.values()),
+                   total_api_known_usdt=sum(r["api_known_usdt"] for r in results.values()))
     print(json.dumps(results, default=str, indent=2, ensure_ascii=False))
 
 
@@ -350,7 +531,8 @@ async def loop(client, agents, cfg, once, stopped):
 
 def run(args):
     env = dotenv_values(".env.arena", interpolate=False)
-    env.update({k: v for k, v in os.environ.items() if k.startswith("ARENA_")})
+    prefixes = ("ARENA_", "OPENAI_", "DEEPSEEK_")
+    env.update({k: v for k, v in os.environ.items() if k.startswith(prefixes)})
     cfg = Config(env)
     with ExitStack() as stack:
         agents = [Agent(stack, cfg, name, args.public, args.report) for name in cfg.providers]
