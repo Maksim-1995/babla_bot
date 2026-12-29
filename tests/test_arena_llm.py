@@ -619,3 +619,278 @@ def test_real_run_merges_provider_env_without_loading_bot_env(tmp_path, monkeypa
     cfg = arena.Config({**dots, "OPENAI_API_KEY": "a", "DEEPSEEK_API_KEY": "b"})
     assert cfg.settings.initial_capital == D("10")
     assert cfg.settings.risk_per_trade_usdt == D("0.25")
+
+
+@pytest.mark.parametrize("route", ["openai", "deepseek", "mozg"])
+@pytest.mark.parametrize("fault", ["missing", "alias", "choices", "refusal", "tools",
+                                   "conflict", "secret", "role"])
+def test_profile_contract_retains_billing(tmp_path, monkeypatch, route, fault):
+    from tests import test_arena_mozg as mozg
+
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        assert "OpenAI-Organization" not in request.headers
+        assert "OpenAI-Project" not in request.headers
+        model = json.loads(request.content)["model"]
+        payload = completion('{"action":"BUY"}')
+        payload["model"] = model
+        if route == "mozg":
+            payload["mozg"] = {"credits_spent": 3, "debug": "opaque"}
+        message = payload["choices"][0]["message"]
+        if fault == "missing":
+            del payload["model"]
+        elif fault == "alias":
+            payload["model"] += "-alias"
+        elif fault == "choices":
+            payload["choices"] *= 2
+        elif fault == "refusal":
+            message["refusal"] = "denied"
+        elif fault == "tools":
+            message["tool_calls"] = [{"type": "function"}]
+        elif fault == "role":
+            message["role"] = "user"
+        elif fault == "secret":
+            payload["model"] = "sk-private"
+        elif route == "mozg":
+            payload["mozg"]["model"] = "other"
+        else:
+            payload["provider"] = "other"
+        rid = "sk-private" if fault == "secret" else "req-42"
+        return httpx2.Response(200, json=payload, headers={"x-request-id": rid})
+
+    lab = mozg.real_lab if route == "mozg" else real_lab
+    index = int(route == "deepseek")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "foreign")
+    monkeypatch.setenv("OPENAI_ORG_ID", "foreign")
+    with lab(tmp_path, monkeypatch, {("deepseek" if index else "gpt"): handler}) as (
+            client, agents, cfg, stack):
+        agent = agents[index]
+        step((client, [agent], cfg))
+        row = agent.sql.execute("SELECT * FROM decisions").fetchone()
+        assert len(calls) == 1 and not agent.db.orders()
+        assert row["provider"] == route and row["requested_model"] == agent.model
+        assert row["request_id"] == (None if fault == "secret" else "req-42")
+        assert row["action"] is None and row["reason"] in {
+            "invalid JSON/contract", "conflicting metadata", "unapproved response model"}
+        assert "sk-private" not in str(tuple(row)) and "opaque" not in str(tuple(row))
+        if fault == "alias":
+            assert row["response_model"] == agent.model + "-alias"
+        if route == "mozg":
+            assert row["credits_spent"] == "3"
+        else:
+            assert D(row["cost"]) > 0
+
+
+@pytest.mark.parametrize("bad", [
+    None, usage() | {"total_tokens": 1}, usage(completion=65), usage(prompt=1000000),
+    usage() | {"prompt_cache_hit_tokens": 1}, usage() | {"prompt_cache_miss_tokens": 2},
+    usage() | {"completion_tokens": "32"}, usage() | {"prompt_tokens": True},
+    usage() | {"input_tokens": 999}, usage() | {"prompt_tokens_details": "bad"},
+])
+def test_unpriced_buy_blocks_key_across_months(tmp_path, monkeypatch, bad):
+    calls = []
+    monkeypatch.setattr(arena.arena_budget, "utc_day", lambda: "2026-12-31")
+    with real_lab(tmp_path, monkeypatch, handlers(
+            gpt=responder('{"action":"BUY"}', usage_value=bad, requests=calls))) as (
+            client, agents, cfg, stack):
+        gpt = agents[0]
+        step((client, agents, cfg))
+        assert not gpt.db.orders()
+        assert gpt.report()["last_reason"] == "unknown cost"
+        assert gpt.report()["unknown_cost_calls"] == 1
+        monkeypatch.setattr(arena.arena_budget, "utc_day", lambda: "2027-01-01")
+        other = make_config({"ARENA_EXPERIMENT_ID": "second"})
+        other.providers["gpt"] = gpt.provider
+        second = arena.Agent(stack, other, "gpt", True)
+        step((client, [second], other))
+        assert len(calls) == 1 and second.report()["last_reason"] == "unknown cost"
+
+
+def test_expensive_cache_and_shared_monthly_limit(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(arena.arena_budget, "utc_day", lambda: "2026-12-31")
+    with real_lab(tmp_path, monkeypatch, handlers(gpt=responder(
+            usage_value=usage(1000, 0, cached=None), requests=calls)),
+            {"ARENA_GPT_CACHED_INPUT_USD_PER_M": "0.9"}) as (client, agents, cfg, stack):
+        gpt = agents[0]
+        step((client, agents, cfg))
+        assert gpt.report()["api_known_usdt"] == D("0.0009")
+        maximum = cfg.max_cost("gpt", gpt.context)
+        other = make_config({"ARENA_EXPERIMENT_ID": "second",
+                             "ARENA_GPT_CACHED_INPUT_USD_PER_M": "0.9",
+                             "ARENA_GPT_MONTHLY_USDT": str(maximum + D("0.0001"))})
+        other.providers["gpt"] = gpt.provider
+        second = arena.Agent(stack, other, "gpt", True)
+        step((client, [second], other))
+        assert len(calls) == 1 and second.report()["last_reason"] == "monthly limit"
+        monkeypatch.setattr(arena.arena_budget, "utc_day", lambda: "2027-01-01")
+        advance(client)
+        step((client, [second], other))
+        assert len(calls) == 2
+
+
+def test_unknown_billing_does_not_block_independent_stop(tmp_path, monkeypatch):
+    from babla_bot.models import Quote
+
+    calls = []
+    with real_lab(tmp_path, monkeypatch, handlers(
+            gpt=responder('{"action":"BUY"}', requests=calls))) as (client, agents, cfg, stack):
+        gpt = agents[0]
+        step((client, agents, cfg))
+        advance(client)
+        gpt.provider = replace(gpt.provider, transport=transport(responder(
+            '{"action":"BUY"}', usage_value=None, requests=calls)))
+        step((client, agents, cfg))
+        assert gpt.report()["last_reason"] == "unknown cost"
+        advance(client)
+        q = client.get_quote()
+        low = Quote(q.bid * D(".95"), q.ask * D(".95"), q.timestamp)
+        monkeypatch.setattr(client, "get_quote", lambda: low)
+        step((client, agents, cfg))
+        assert [o["side"] for o in gpt.db.orders()] == ["Buy", "Sell"]
+        assert len(calls) == 2
+
+
+def test_shared_daily_limit_and_profile_binding(tmp_path, monkeypatch):
+    calls = []
+    with real_lab(tmp_path, monkeypatch, handlers(gpt=responder(requests=calls)),
+                  {"ARENA_GPT_DAILY_REQUESTS": "1"}) as (client, agents, cfg, stack):
+        step((client, agents, cfg))
+        other = make_config({"ARENA_EXPERIMENT_ID": "second"})
+        other.providers["gpt"] = agents[0].provider
+        public = arena.Agent(stack, other, "gpt", True)
+        step((client, [public], other))
+        assert public.report()["last_reason"] == "daily limit"
+        assert len(calls) == 1
+        changed = make_config({"OPENAI_API_KEY": "different-key"})
+        changed.providers["gpt"] = replace(changed.providers["gpt"], transport=transport(
+            responder(requests=calls)))
+        same = arena.Agent(stack, changed, "gpt", True)
+        step((client, [same], changed))
+        assert same.report()["last_reason"] == "profile changed" and len(calls) == 1
+
+
+def test_atomic_reservation_crash_and_manual_verification(tmp_path):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+    from threading import Barrier
+
+    cfg = make_config()
+    key = cfg.key_ids["gpt"]
+    barrier = Barrier(2)
+
+    def reserve(experiment):
+        budget = arena.arena_budget.Budget()
+        with closing(budget.db):
+            barrier.wait(timeout=5)
+            return budget.reserve(key, experiment, "gpt", "public", 1,
+                                  cfg.real["gpt"], D("0.01"))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(reserve, ("one", "two")))
+    assert sorted(reason for _, reason in results) == ["pending", "unknown cost"]
+    call = next(token for token, _ in results if token)
+    budget = arena.arena_budget.Budget()
+    with closing(budget.db):
+        row = budget.db.execute("SELECT * FROM calls").fetchone()
+        assert row["reported"] is None and row["maximum"] == "0.01"
+        budget.claim(call, key, cfg.real["gpt"].provider, cfg.real["gpt"].model)
+        with pytest.raises(PermissionError):
+            budget.claim(call, key, cfg.real["gpt"].provider, cfg.real["gpt"].model)
+        assert cfg.providers["gpt"].key not in str(tuple(row))
+        with pytest.raises(ValueError):
+            budget.reconcile(call, "credits", "0", "a" * 64)
+        with pytest.raises(ValueError):
+            budget.reconcile(call, "USDT", "-1", "a" * 64)
+        with pytest.raises(ValueError):
+            budget.reconcile(call, "USDT", "0.1", "opaque")
+        assert not budget.resolved(call)
+        budget.reconcile(call, "USDT", "0.1", "a" * 64)
+        with pytest.raises(sqlite3.IntegrityError):
+            budget.reconcile(call, "USDT", "0", "b" * 64)
+        assert budget.reserve(key, row["experiment"], "gpt", "public", 1,
+                              cfg.real["gpt"], D(".01"))[1] == "already reserved"
+        assert budget.reserve(key, "new", "gpt", "public", 2,
+                              cfg.real["gpt"], D(".95"))[1] == "monthly limit"
+
+
+def test_reconcile_timeout_without_retry(tmp_path, monkeypatch):
+    calls = []
+
+    def lost(request):
+        calls.append(request)
+        raise httpx2.ReadTimeout("secret", request=request)
+
+    with real_lab(tmp_path, monkeypatch, handlers(gpt=lost)) as (client, agents, cfg, stack):
+        gpt = agents[0]
+        step((client, agents, cfg))
+        assert len(calls) == 1
+        call = gpt.sql.execute("SELECT reservation FROM decisions").fetchone()[0]
+        advance(client)
+        step((client, agents, cfg))
+        assert len(calls) == 1 and gpt.report()["last_reason"] == "unknown cost"
+        budget = arena.arena_budget.Budget()
+        try:
+            budget.reconcile(call, "USDT", "0.001", "a" * 64)
+        finally:
+            budget.db.close()
+        step((client, agents, cfg))
+        assert len(calls) == 1
+        advance(client)
+        step((client, agents, cfg))
+        assert len(calls) == 2 and gpt.report()["last_reason"] == "provider:APITimeoutError"
+
+
+@pytest.mark.parametrize("route", ["openai", "deepseek", "mozg"])
+def test_error_header_is_filtered_before_sdk_debug(tmp_path, monkeypatch, caplog, route):
+    from tests import test_arena_mozg as mozg
+
+    def denied(request):
+        return httpx2.Response(403, headers={"x-request-id": "sk-private",
+                                              "x-secret": "opaque-private"},
+                               json={"error": {"message": "opaque-private"}})
+
+    lab = mozg.real_lab if route == "mozg" else real_lab
+    index = int(route == "deepseek")
+    with caplog.at_level("DEBUG"), lab(tmp_path, monkeypatch,
+            {("deepseek" if index else "gpt"): denied}) as (client, agents, cfg, stack):
+        agent = agents[index]
+        step((client, [agent], cfg))
+        row = agent.sql.execute("SELECT * FROM decisions").fetchone()
+        assert row["request_id"] is None and row["reason"] == "provider:403"
+        for secret in ("sk-private", "opaque-private"):
+            assert secret not in caplog.text and secret not in str(tuple(row))
+
+
+def test_paid_adapter_requires_reservation(tmp_path, monkeypatch):
+    with real_lab(tmp_path, monkeypatch, handlers()) as (client, agents, cfg, stack):
+        agent = agents[0]
+        step((client, agents, cfg))
+        with pytest.raises(PermissionError):
+            asyncio.run(replace(agent.provider, transport=None)(agent.context))
+
+
+@pytest.mark.parametrize("status,content", [
+    (200, '{"action":[]}'), (200, '{"action":"BUY","action":"HOLD"}'),
+    (400, '{"action":"BUY"}'), (503, '{"action":"BUY"}'),
+])
+def test_rejected_response_keeps_consistent_charges(tmp_path, monkeypatch, status, content):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        payload = completion(content)
+        payload["model"] = json.loads(request.content)["model"]
+        payload["request_id"] = "request-body-42"
+        return httpx2.Response(status, json=payload)
+
+    with real_lab(tmp_path, monkeypatch, handlers(gpt=handler)) as (client, agents, cfg, stack):
+        step((client, agents, cfg))
+        agent = agents[0]
+        row = agent.sql.execute("SELECT * FROM decisions").fetchone()
+        assert not agent.db.orders() and row["action"] is None and len(calls) == 1
+        assert row["request_id"] == "request-body-42" and D(row["cost"]) > 0
+        assert row["reason"] == (f"provider:{status}" if status >= 400 else "invalid JSON/contract")

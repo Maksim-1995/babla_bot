@@ -4,12 +4,13 @@ import hashlib
 import json
 import os
 import re
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .arena_budget import Budget
 from .models import D, ZERO
 from .prompts import load_prompt, prompt_sha256
 
@@ -50,11 +51,6 @@ APPROVED_MODELS = {
         "openai/gpt-6-sol": {"openai/gpt-6-sol"},
     },
 }
-_SAFE_KEY = re.compile(r"[A-Za-z0-9_.-]{1,64}$")
-_SECRET_KEY_MARKERS = (
-    "secret", "api_key", "apikey", "token", "authorization", "password",
-    "cookie", "credential", "header", "prompt", "content", "message",
-)
 _CONTEXT_KEYS = {
     "market", "cash_usdt", "btc", "equity_usdt", "entry",
     "buy_limit_usdt", "last_action", "fee_rate", "slippage_bps",
@@ -137,7 +133,8 @@ def validate(raw):
     if not isinstance(raw, str) or len(raw) > 256:
         raise ValueError("invalid response")
     value = json.loads(raw, object_pairs_hook=unique)
-    if not isinstance(value, dict) or value.get("action") not in _ALLOWED_ACTIONS:
+    if (not isinstance(value, dict) or not isinstance(value.get("action"), str)
+            or value["action"] not in _ALLOWED_ACTIONS):
         raise ValueError("invalid action")
     return value["action"]
 
@@ -153,7 +150,8 @@ class Reply:
     request_id: str | None = None
     credits_spent: Decimal | None = None
     credits_rounded: bool | None = None
-    provider_data: str | None = None
+    rejection: str | None = None
+    http_error: int | None = None
 
 
 @dataclass(frozen=True)
@@ -178,63 +176,35 @@ def _text(value, limit=256):
     return value
 
 
-def _credits(value):
+def parse_credits(value):
     if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str) and not re.fullmatch(r"[0-9]{1,19}(?:[.]0{1,12})?", value):
         return None
     try:
         value = Decimal(str(value))
     except Exception:
         return None
-    if not value.is_finite() or value < 0:
+    if not value.is_finite() or not 0 <= value < 2**63 or value != value.to_integral_value():
+        return None
+    return Decimal(int(value))
+
+
+def safe_id(value, secrets=()):
+    if not _text(value) or not re.fullmatch(r"[a-zA-Z0-9_./:-]+", value):
+        return None
+    if any(secret and secret.casefold() in value.casefold() for secret in secrets):
         return None
     return value
 
 
-def _safe_metadata(value, *, secret_values=(), depth=0):
-    if depth > 4:
-        return None
-    if value is None or isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return value if abs(value) < 2**63 else None
-    if isinstance(value, float):
-        return value if value == value and value not in (float("inf"), float("-inf")) else None
-    if isinstance(value, Decimal):
-        return str(value) if value.is_finite() else None
-    if isinstance(value, str):
-        if len(value) > 1024 or any(ord(c) < 32 or ord(c) == 127 for c in value):
-            return None
-        lowered = value.lower()
-        if ("sk-" in lowered or "mori_sk" in lowered or "bearer " in lowered
-                or "secret" in lowered):
-            return None
-        if any(secret and secret in value for secret in secret_values):
-            return None
-        return value
-    if isinstance(value, list):
-        if len(value) > 16:
-            return None
-        result = []
-        for item in value[:16]:
-            clean = _safe_metadata(item, secret_values=secret_values, depth=depth + 1)
-            if clean is not None:
-                result.append(clean)
-        return result
-    if isinstance(value, dict):
-        if len(value) > 32:
-            return None
-        result = {}
-        for key, item in value.items():
-            if not isinstance(key, str) or not _SAFE_KEY.fullmatch(key):
-                continue
-            lowered = key.lower()
-            if key != "credits_spent" and any(marker in lowered for marker in _SECRET_KEY_MARKERS):
-                continue
-            clean = _safe_metadata(item, secret_values=secret_values, depth=depth + 1)
-            if clean is not None:
-                result[key] = clean
-        return result
-    return None
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate response field")
+        result[key] = value
+    return result
 
 
 def _parse_decimal(value, *, positive=False, nonnegative=False):
@@ -308,35 +278,39 @@ def _usage_value(usage, name):
 
 def _normalize_usage(usage, context, tokens):
     """Return validated (inputs, outputs, cached, reasoning); invalid -> all None."""
-    if usage is None:
+    if not isinstance(usage, dict):
         return None, None, None, None
     inputs = _usage_value(usage, "prompt_tokens")
     outputs = _usage_value(usage, "completion_tokens")
     total = _usage_value(usage, "total_tokens")
     if any(type(n) is not int or n < 0 or n >= 2**63 for n in (inputs, outputs, total)):
         return None, None, None, None
-    if total != inputs + outputs:
+    if inputs == 0 or total != inputs + outputs:
         return None, None, None, None
     max_input = len((PROMPT + context).encode("utf-8")) + 64
     if inputs > max_input or outputs > tokens:
         return None, None, None, None
     details = _usage_value(usage, "prompt_tokens_details")
-    cached = getattr(details, "cached_tokens", None) if details is not None else None
-    if cached is None and not isinstance(details, dict):
-        cached = getattr(usage, "prompt_cache_hit_tokens", None)
-    elif isinstance(details, dict):
-        cached = details.get("cached_tokens")
-    if cached is None:
-        cached = getattr(usage, "prompt_cache_hit_tokens", None)
-    if cached is not None and (type(cached) is not int or cached < 0 or cached > inputs):
-        return None, None, None, None
     cdetails = _usage_value(usage, "completion_tokens_details")
-    reasoning = getattr(cdetails, "reasoning_tokens", None) if cdetails is not None else None
-    if isinstance(cdetails, dict):
-        reasoning = cdetails.get("reasoning_tokens")
-    if reasoning is not None and (
-            type(reasoning) is not int or reasoning < 0 or reasoning > outputs):
+    if any(item is not None and not isinstance(item, dict) for item in (details, cdetails)):
         return None, None, None, None
+    cached = _usage_value(details, "cached_tokens")
+    hit = _usage_value(usage, "prompt_cache_hit_tokens")
+    miss = _usage_value(usage, "prompt_cache_miss_tokens")
+    reasoning = _usage_value(cdetails, "reasoning_tokens")
+    for value, limit in ((cached, inputs), (hit, inputs), (miss, inputs), (reasoning, outputs)):
+        if value is not None and (type(value) is not int or not 0 <= value <= limit):
+            return None, None, None, None
+    if cached is None:
+        cached = hit
+    if cached is not None and hit is not None and cached != hit:
+        return None, None, None, None
+    if miss is not None and cached is not None and cached + miss != inputs:
+        return None, None, None, None
+    for field, expected in (("input_tokens", inputs), ("output_tokens", outputs)):
+        value = _usage_value(usage, field)
+        if value is not None and (type(value) is not int or value != expected):
+            return None, None, None, None
     return inputs, outputs, cached, reasoning
 
 
@@ -365,6 +339,7 @@ class Provider:
     thinking: str = "disabled"
     reasoning_effort: str | None = None
     allow_network: bool = False
+    reservation: str | None = None
     transport: object | None = field(default=None, repr=False, compare=False)
 
     @classmethod
@@ -379,7 +354,7 @@ class Provider:
 
     async def complete(self, context, timeout, tokens, *, mock_transport=None):
         import httpx2
-        from openai import AsyncOpenAI
+        from openai import APIStatusError, AsyncOpenAI
 
         if self.name not in {"openai", "deepseek", "mozg"}:
             raise ValueError("Неизвестный LLM-провайдер")
@@ -399,6 +374,12 @@ class Provider:
             validate_context(context)
             validate_endpoint(self.name, self.url)
             validate_model(self.name, self.model)
+            if not self.reservation or tokens != self.tokens:
+                raise PermissionError("Требуется резерв расходов")
+            budget = Budget()
+            with closing(budget.db):
+                budget.claim(self.reservation, hashlib.sha256(self.key.encode()).hexdigest(),
+                             self.name, self.model)
             transport = None
         else:
             raise PermissionError("Платные запросы отключены")
@@ -443,56 +424,75 @@ class Provider:
             if self.thinking == "enabled" and self.reasoning_effort:
                 params["reasoning_effort"] = self.reasoning_effort
 
-        http_client = httpx2.AsyncClient(transport=transport, trust_env=False)
+        async def filter_response(response):
+            # The SDK debug logger reads this header before returning a response.
+            if not safe_id(response.headers.get("x-request-id"), (self.key,)):
+                response.headers.pop("x-request-id", None)
+
+        http_client = httpx2.AsyncClient(transport=transport, trust_env=False,
+                                         follow_redirects=False,
+                                         event_hooks={"response": [filter_response]})
         with _sdk_env_guard():
             client = AsyncOpenAI(api_key=self.key, base_url=self.url, timeout=timeout,
                                  max_retries=0, http_client=http_client)
+        http_error = None
         async with client:
-            response = await client.chat.completions.create(**params)
-        choices = getattr(response, "choices", None)
-        choice = choices[0] if isinstance(choices, (list, tuple)) and len(choices) == 1 else None
-        message = getattr(choice, "message", None) if choice is not None else None
-        valid_choice = (
-            choice is not None
-            and getattr(choice, "finish_reason", None) == "stop"
-            and message is not None
-            and getattr(message, "refusal", None) in (None, "")
-            and getattr(message, "tool_calls", None) in (None, [])
+            try:
+                raw = await client.chat.completions.with_raw_response.create(**params)
+            except APIStatusError as exc:
+                if not self.reservation:
+                    raise
+                # An HTTP failure can still carry billable usage.
+                raw = exc.response
+                http_error = exc.status_code
+        # Preserve original field types and prefer the HTTP request ID over body metadata.
+        request_id = safe_id(raw.headers.get("x-request-id"), (self.key,))
+        try:
+            response = json.loads(raw.content, object_pairs_hook=_unique_fields)
+        except (ValueError, RecursionError):
+            return Reply("", request_id=request_id, rejection="invalid envelope", http_error=http_error)
+        if not isinstance(response, dict):
+            return Reply("", request_id=request_id, rejection="invalid envelope", http_error=http_error)
+        if request_id is None:
+            request_id = safe_id(response.get("request_id"), (self.key,))
+        response_model = safe_id(response.get("model"), (self.key,))
+        choices = response.get("choices")
+        choice = choices[0] if isinstance(choices, list) and len(choices) == 1 else None
+        choice = choice if isinstance(choice, dict) else {}
+        message = choice.get("message")
+        message = message if isinstance(message, dict) else {}
+        valid = (
+            choice.get("index") == 0 and type(choice.get("index")) is int
+            and choice.get("finish_reason") == "stop"
+            and message.get("role") == "assistant"
         )
-        content = getattr(message, "content", "") if valid_choice else ""
-        if not isinstance(content, str):
-            content = ""
-        usage = getattr(response, "usage", None)
-        inputs, outputs, cached, reasoning = _normalize_usage(usage, context, tokens)
-        response_model = _text(getattr(response, "model", None))
-        request_id = _text(getattr(response, "_request_id", None))
-        if self.name != "mozg":
-            return Reply(content, inputs, outputs, cached, reasoning,
-                         response_model=response_model, request_id=request_id)
-
-        extra = getattr(response, "mozg", None)
-        if extra is None:
-            model_extra = getattr(response, "model_extra", None)
-            if isinstance(model_extra, dict):
-                extra = model_extra.get("mozg")
-        provider_data = None
-        credits_spent = None
-        credits_rounded = None
+        extra = response.get("mozg")
+        metadata = [response, choice, message]
+        rejection = None
         if isinstance(extra, dict):
-            credits_raw = extra.get("credits_spent")
-            credits_spent = _credits(credits_raw)
-            if credits_spent is not None:
-                credits_rounded = True
-            clean = _safe_metadata(extra, secret_values=(self.key,))
-            if isinstance(clean, dict) and clean:
-                try:
-                    serialized = json.dumps(clean, ensure_ascii=False, default=str,
-                                            separators=(",", ":"))
-                    if len(serialized) <= 16384:
-                        provider_data = serialized
-                except (TypeError, ValueError):
-                    provider_data = None
-        return Reply(content, inputs, outputs, cached, reasoning,
-                     response_model=response_model, request_id=request_id,
-                     credits_spent=credits_spent, credits_rounded=credits_rounded,
-                     provider_data=provider_data)
+            metadata.append(extra)
+        elif extra is not None:
+            rejection = "conflicting metadata"
+        if response.get("object") != "chat.completion" or response.get("n", 1) != 1:
+            rejection = "conflicting metadata"
+        for item in metadata:
+            if (item.get("model", response_model) != response_model
+                    or item.get("requested_model", self.model) != self.model
+                    or item.get("response_model", response_model) != response_model
+                    or item.get("provider", self.name) != self.name
+                    or item.get("request_id", request_id) != request_id):
+                rejection = "conflicting metadata"
+        if any(item.get("error") is not None or item.get("refusal") not in (None, "")
+               or item.get("tool_calls") not in (None, []) or item.get("function_call") is not None
+               for item in metadata):
+            valid = False
+        content = message.get("content") if valid else ""
+        usage = response.get("usage")
+        inputs, outputs, cached, reasoning = _normalize_usage(usage, context, tokens)
+        credits = None
+        if self.name == "mozg" and isinstance(extra, dict):
+            credits = parse_credits(extra.get("credits_spent"))
+        return Reply(content if isinstance(content, str) else "", inputs, outputs,
+                     cached, reasoning, response_model=response_model, request_id=request_id,
+                     credits_spent=credits, credits_rounded=True if credits is not None else None,
+                     rejection=rejection, http_error=http_error)

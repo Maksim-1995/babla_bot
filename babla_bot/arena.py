@@ -7,8 +7,8 @@ import sqlite3
 import re
 import signal
 import time
-from contextlib import ExitStack
-from dataclasses import astuple, dataclass
+from contextlib import ExitStack, closing
+from dataclasses import astuple, dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -19,8 +19,9 @@ from dotenv import dotenv_values
 from .arena_ai import (APPROVED_MODELS, CONTEXT_SCHEMA_VERSION, MOZG_EFFORTS,
                        MOZG_MODEL_PROFILES, PROMPT, PROMPT_SHA256, VERSION,
                        Provider, Stub, code_revision, mozg_request,
-                       response_model_approved, validate, validate_context,
+                       parse_credits, response_model_approved, safe_id, validate, validate_context,
                        validate_endpoint, validate_model)
+from . import arena_budget
 from .config import Settings
 from .exchange import BybitClient
 from .execution import PaperExecutor, _link
@@ -110,6 +111,7 @@ class Config:
                 or self.monthly < 0 or min(self.input, self.output) <= 0):
             raise ValueError("Проверьте параметры Arena")
         self.real = {}
+        self.key_ids = {}
         self.providers = {}
         gpt_provider = (text(env.get("ARENA_GPT_PROVIDER")) or "openai").lower()
         if gpt_provider not in {"openai", "mozg"}:
@@ -195,6 +197,7 @@ class Config:
                     thinking = (text(env.get("ARENA_DEEPSEEK_THINKING")) or "disabled").lower()
                     if thinking not in {"enabled", "disabled"}:
                         raise ValueError("ARENA_DEEPSEEK_THINKING должен быть enabled или disabled")
+            self.key_ids[name] = hashlib.sha256(key.encode()).hexdigest()
             self.providers[name] = Provider(
                 provider, model, url, key, timeout=self.timeout, tokens=tokens,
                 thinking=thinking, reasoning_effort=effort, allow_network=True)
@@ -212,8 +215,7 @@ class Config:
             return self.cost(len(PROMPT) + len(context), self.tokens)
         ac = self.real[name]
         if ac.provider == "mozg":
-            # Mozg credits are reserved server-side for max_tokens; no invented
-            # USD tariff or reservation estimate is used locally.
+            # Only a request count can be reserved locally for MOZG.
             return None
         # UTF-8 byte count is a conservative token upper bound for this ASCII JSON.
         max_input = len((PROMPT + context).encode("utf-8")) + 64
@@ -226,9 +228,9 @@ class Config:
         ac = self.real[name]
         if ac.provider == "mozg":
             return None
-        # Missing cache breakdown is charged at the full input tariff (upper bound).
-        cached_tokens = 0 if cached is None else cached
-        return ((inputs - cached_tokens) * ac.input + cached_tokens * ac.cached
+        if cached is None:
+            cached = inputs if ac.cached > ac.input else 0
+        return ((inputs - cached) * ac.input + cached * ac.cached
                 + outputs * ac.output) / 1_000_000 * ac.rate
 
     def tariff(self, name):
@@ -240,7 +242,7 @@ class Config:
             return encode(dict(source="mozg", currency="credits",
                                credits_field="mozg.credits_spent",
                                credits_reported="rounded_up",
-                               usd_equivalent=None, server_key_spend_limit=True))
+                               usd_equivalent=None, server_key_spend_limit=None))
         return encode(dict(source=ac.provider, unit="USD/1M", currency="USD",
                            input=ac.input, output=ac.output, cached_input=ac.cached,
                            usd_usdt_rate=ac.rate))
@@ -278,8 +280,9 @@ class Agent:
             validate(encode({"action": self.provider.action}))
         else:
             self.model = self.acfg.model
-        source = "public" if public else "recording"
-        path = Path("data/arena") / cfg.experiment / source / name / "paper.sqlite3"
+        self.reservation = None
+        self.source = "public" if public else "recording"
+        path = Path("data/arena") / cfg.experiment / self.source / name / "paper.sqlite3"
         if path.resolve() != path.absolute() or (path.exists() and path.stat().st_nlink != 1):
             raise ValueError("Путь состояния Arena не изолирован")
         if report and not path.exists():
@@ -290,7 +293,7 @@ class Agent:
         stack.callback(self.db.close)
         if existing and not self.db.get_meta("identity"):
             raise ValueError("Неизвестная БД")
-        self.db.bind_identity(encode([cfg.experiment, source, name, self.model, VERSION, cfg.count]))
+        self.db.bind_identity(encode([cfg.experiment, self.source, name, self.model, VERSION, cfg.count]))
         self.sql = self.db.conn
         with self.sql:
             self.sql.execute("""CREATE TABLE IF NOT EXISTS decisions(
@@ -300,6 +303,7 @@ class Agent:
                 link TEXT, PRIMARY KEY(experiment,agent,candle))""")
             columns = {row["name"] for row in self.sql.execute("PRAGMA table_info(decisions)")}
             for column, kind in (("cached", "INTEGER"), ("reasoning", "INTEGER"),
+                                 ("reservation", "TEXT"), ("requested_model", "TEXT"), ("provider", "TEXT"),
                                  ("response_model", "TEXT"), ("request_id", "TEXT"),
                                  ("credits_spent", "TEXT"), ("credits_rounded", "INTEGER"),
                                  ("provider_data", "TEXT")):
@@ -338,37 +342,42 @@ class Agent:
                                    entry=p.cost_basis / p.btc if p.btc else None,
                                    buy_limit_usdt=limit, last_action=last[0] if last else None,
                                    fee_rate=self.s.fee_rate, slippage_bps=self.s.max_slippage_bps))
-        day = datetime.fromtimestamp(now / 1000, timezone.utc).date().isoformat()
-        is_mozg = self.acfg is not None and self.acfg.provider == "mozg"
-        if is_mozg:
-            rows = list(self.sql.execute("SELECT day,credits_spent FROM decisions "
-                                         "WHERE requested=1 AND day LIKE ?",
-                                         (day[:7] + "%",)))
-            daily = self.acfg.daily
-            reason = "pending"
-            if sum(r["day"] == day for r in rows) >= daily:
-                reason = "daily limit"
-            elif any(r["credits_spent"] is None for r in rows):
-                reason = "unknown credits"
+        self.reservation = None
+        maximum = cfg.max_cost(self.name, self.context)
+        if self.acfg:
+            day = arena_budget.utc_day()
+            field = "credits_spent" if self.acfg.provider == "mozg" else "cost"
+            try:
+                budget = arena_budget.Budget()
+                with closing(budget.db):
+                    unresolved = self.sql.execute(f"""SELECT reservation FROM decisions
+                        WHERE requested=1 AND {field} IS NULL""")
+                    if any(not budget.resolved(row[0]) for row in unresolved):
+                        reason = "unknown credits" if field == "credits_spent" else "unknown cost"
+                    else:
+                        self.reservation, reason = budget.reserve(
+                            cfg.key_ids[self.name], cfg.experiment, self.name, self.source,
+                            candle, self.acfg, maximum)
+            except (sqlite3.Error, OSError, ValueError):
+                reason = "budget unavailable"
         else:
+            day = datetime.fromtimestamp(now / 1000, timezone.utc).date().isoformat()
             rows = list(self.sql.execute("SELECT day,cost FROM decisions WHERE requested=1 "
                                          "AND day LIKE ?", (day[:7] + "%",)))
-            maximum = cfg.max_cost(self.name, self.context)
-            daily = cfg.daily if self.acfg is None else self.acfg.daily
-            monthly = cfg.monthly if self.acfg is None else self.acfg.monthly
             reason = "pending"
-            if sum(r["day"] == day for r in rows) >= daily:
+            if sum(r["day"] == day for r in rows) >= cfg.daily:
                 reason = "daily limit"
             elif any(r["cost"] is None for r in rows):
                 reason = "unknown cost"
-            elif sum(D(r["cost"]) for r in rows) + maximum > monthly:
+            elif sum(D(r["cost"]) for r in rows) + maximum > cfg.monthly:
                 reason = "monthly limit"
         tariff = cfg.tariff(self.name)
         with self.sql:
             self.sql.execute("""INSERT INTO decisions
-                (experiment,agent,candle,day,context,version,tariff,requested,reason)
-                VALUES(?,?,?,?,?,?,?,?,?)""", (cfg.experiment, self.name, candle, day,
-                    self.context, VERSION, tariff, int(reason == "pending"), reason))
+                (experiment,agent,candle,day,context,version,tariff,requested,reason,requested_model,provider,reservation)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", (cfg.experiment, self.name, candle, day,
+                    self.context, VERSION, tariff, int(reason == "pending"), reason, self.model,
+                    self.acfg.provider if self.acfg else "stub", self.reservation))
         self.candle = candle
         return reason == "pending"
 
@@ -379,18 +388,34 @@ class Agent:
                 (reason, link, request_id, self.candle))
 
     async def ask(self):
+        if self.acfg:
+            if not self.reservation:
+                return None
+            reservation, self.reservation = self.reservation, None
+        secrets = tuple(getattr(p, "key", None) for p in self.cfg.providers.values())
         try:
-            reply = await self.provider(self.context)
+            provider = self.provider
+            if self.acfg and isinstance(provider, Provider) and hasattr(provider, "reservation"):
+                if (provider.name != self.acfg.provider or provider.model != self.model
+                        or provider.tokens != self.acfg.tokens
+                        or hashlib.sha256(provider.key.encode()).hexdigest() != self.cfg.key_ids[self.name]):
+                    self.finish("profile changed")
+                    return None
+                provider = replace(provider, reservation=reservation)
+            reply = await provider(self.context)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             code = getattr(exc, "status_code", None)
-            label = (str(code) if isinstance(code, int) and 100 <= code <= 599
-                     else type(exc).__name__)
-            request_id = getattr(exc, "request_id", None)
-            if not isinstance(request_id, str) or not request_id or len(request_id) > 256:
-                request_id = None
+            label = "error"
+            if type(code) is int and 100 <= code <= 599:
+                label = str(code)
+            elif isinstance(exc, asyncio.TimeoutError) or type(exc).__name__ == "APITimeoutError":
+                label = "APITimeoutError"
+            request_id = safe_id(getattr(exc, "request_id", None), secrets)
             self.finish("provider:" + label, request_id=request_id)
+            if self.acfg:
+                self.record_charge(reservation, None, request_id)
             return None
         try:
             action = validate(reply.content)
@@ -407,39 +432,30 @@ class Agent:
                 type(reasoning) is not int or not 0 <= reasoning <= o):
             known = False
         is_mozg = self.acfg is not None and self.acfg.provider == "mozg"
+        cost = credits = credits_rounded = provider_data = None
         if is_mozg:
-            cost = None
-            credits = getattr(reply, "credits_spent", None)
-            if credits is not None and not isinstance(credits, bool):
-                try:
-                    credits = D(credits)
-                except Exception:
-                    credits = None
-                if credits is not None and credits < ZERO:
-                    credits = None
-            else:
-                credits = None
-            credits_rounded = (int(bool(getattr(reply, "credits_rounded", False)))
-                               if credits is not None else None)
-        else:
-            cost = str(self.cfg.cost_for(self.name, i, o, cached)) if known else None
-            credits = None
-            credits_rounded = None
-        response_model = getattr(reply, "response_model", None)
-        if not isinstance(response_model, str) or not response_model:
-            response_model = None
-        elif len(response_model) > 256:
-            response_model = response_model[:256]
-        request_id = getattr(reply, "request_id", None)
-        if not isinstance(request_id, str) or not request_id:
-            request_id = None
-        elif len(request_id) > 256:
-            request_id = request_id[:256]
-        provider_data = getattr(reply, "provider_data", None)
-        if not isinstance(provider_data, str) or not provider_data:
-            provider_data = None
-        elif len(provider_data) > 16384:
-            provider_data = None
+            credits = parse_credits(reply.credits_spent)
+            if credits is not None:
+                credits_rounded = 1
+                provider_data = encode({"credits_spent": int(credits)})
+        elif known:
+            cost = str(self.cfg.cost_for(self.name, i, o, cached))
+        response_model = safe_id(reply.response_model, secrets)
+        request_id = safe_id(reply.request_id, secrets)
+        reason = "ready" if action else "invalid JSON/contract"
+        if self.acfg:
+            if type(reply.http_error) is int and 100 <= reply.http_error <= 599:
+                reason = "provider:" + str(reply.http_error)
+            elif not response_model_approved(self.acfg.provider, self.model, response_model):
+                reason = "unapproved response model"
+            elif reply.rejection:
+                reason = reply.rejection if reply.rejection == "invalid envelope" else "conflicting metadata"
+            elif action == "BUY" and is_mozg and credits is None:
+                reason = "unknown credits"
+            elif action == "BUY" and not known:
+                reason = "unknown cost" if not is_mozg else "invalid usage"
+            if reason != "ready":
+                action = None
         with self.sql:
             self.sql.execute("""UPDATE decisions SET action=?,inputs=?,outputs=?,cached=?,
                 reasoning=?,cost=?,credits_spent=?,credits_rounded=?,response_model=?,
@@ -449,8 +465,21 @@ class Agent:
                  reasoning if known and type(reasoning) is int else None,
                  cost, None if credits is None else str(credits), credits_rounded,
                  response_model, request_id, provider_data,
-                 "ready" if action else "invalid JSON/contract", self.candle))
+                 reason, self.candle))
+        if self.acfg:
+            if not self.record_charge(reservation, credits if is_mozg else cost, request_id):
+                self.finish("budget unavailable")
+                return None
         return action
+
+    def record_charge(self, reservation, amount, request_id):
+        try:
+            budget = arena_budget.Budget()
+            with closing(budget.db):
+                budget.record(reservation, amount, request_id)
+        except (sqlite3.Error, OSError, ValueError):
+            return False
+        return True
 
     def trade(self, action, q, now, stop=False):
         p = self.db.portfolio()
@@ -529,8 +558,9 @@ class Agent:
                           fees_usdt=fees, stub_api_known_usdt=cost, api_known_usdt=cost,
                           after_known_usdt=D(stats["net_profit_usdt"]) - cost,
                           unknown_cost_calls=sum(r["requested"] and r["cost"] is None for r in rows))
-        response_models = [r["response_model"] for r in rows if r["response_model"]]
-        request_ids = [r["request_id"] for r in rows if r["request_id"]]
+        secrets = tuple(getattr(p, "key", None) for p in self.cfg.providers.values())
+        response_models = [r["response_model"] for r in rows if safe_id(r["response_model"], secrets)]
+        request_ids = [r["request_id"] for r in rows if safe_id(r["request_id"], secrets)]
         result.update(
             skipped=sum(r["reason"] not in ("Filled", "held") for r in rows),
             provider_errors=sum(r["reason"].startswith("provider:") for r in rows),

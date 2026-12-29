@@ -220,7 +220,8 @@ def test_mozg_base_url_model_payload_metadata_and_separate_credits(tmp_path, mon
         assert row["response_model"] == "openai/gpt-6-luna"
         assert row["request_id"] == "req-mozg-1"
         assert json.loads(row["provider_data"]) == {
-            "credits_spent": 7, "extra": {"k": "v"}}
+            "credits_spent": 7}
+        assert "extra" not in row["provider_data"]
         tariff = json.loads(row["tariff"])
         assert tariff["source"] == "mozg" and tariff["currency"] == "credits"
         assert tariff["credits_reported"] == "rounded_up"
@@ -407,3 +408,51 @@ def test_mozg_run_merges_mozg_env_and_uses_only_paper(tmp_path, monkeypatch):
     assert seen["mozg"] == (
         "openai/gpt-6-luna", "https://api.mozg.world/v1", "mori_sk-process-env-SECRET")
     assert set(seen) == {"mozg", "deepseek"}
+
+
+@pytest.mark.parametrize("charge", [None, False, "NaN", "Infinity", -1, 0.5])
+def test_mozg_unverified_buy_blocks_other_experiment(tmp_path, monkeypatch, charge):
+    calls = []
+    with real_lab(tmp_path, monkeypatch, handlers(responder(
+            '{"action":"BUY"}', mozg={"credits_spent": charge}, requests=calls))) as (
+            client, agents, cfg, stack):
+        gpt = agents[0]
+        step((client, agents, cfg))
+        assert not gpt.db.orders() and gpt.report()["last_reason"] == "unknown credits"
+        other = make_config({"ARENA_EXPERIMENT_ID": "second"})
+        other.providers["gpt"] = gpt.provider
+        public = arena.Agent(stack, other, "gpt", True)
+        step((client, [public], other))
+        assert public.report()["last_reason"] == "unknown credits" and len(calls) == 1
+
+
+def test_mozg_invalid_usage_keeps_rounded_credits(tmp_path, monkeypatch):
+    with real_lab(tmp_path, monkeypatch, handlers(responder(
+            '{"action":"BUY"}', usage_value=None))) as (client, agents, cfg, stack):
+        step((client, agents, cfg))
+        gpt = agents[0]
+        assert not gpt.db.orders() and gpt.report()["last_reason"] == "invalid usage"
+        assert gpt.report()["credits_spent_reported_ceil"] == 7
+        assert gpt.report()["api_known_usdt"] is None
+
+
+def test_mozg_rounded_charge_and_shared_daily_limit(tmp_path, monkeypatch):
+    calls = []
+    with real_lab(tmp_path, monkeypatch, handlers(responder(
+            '{"action":"BUY"}', model="unapproved", requests=calls)),
+            {"ARENA_GPT_DAILY_REQUESTS": "1"}) as (client, agents, cfg, stack):
+        gpt = agents[0]
+        step((client, agents, cfg))
+        assert not gpt.db.orders()
+        other = make_config({"ARENA_EXPERIMENT_ID": "second"})
+        other.providers["gpt"] = gpt.provider
+        public = arena.Agent(stack, other, "gpt", True)
+        step((client, [public], other))
+        assert len(calls) == 1 and public.report()["last_reason"] == "daily limit"
+        budget = arena.arena_budget.Budget()
+        try:
+            row = budget.db.execute("SELECT * FROM calls WHERE unit='credits'").fetchone()
+            assert row["maximum"] is None and row["monthly"] is None
+            assert row["reported"] == "7"
+        finally:
+            budget.db.close()
