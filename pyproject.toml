@@ -21,4 +21,4 @@ pythonpath = ["."]
 addopts = "-q"
 
 [tool.setuptools.package-data]
-babla_bot = ["arena_sample.json"]
+babla_bot = ["arena_sample.json", "prompts/*.txt"]

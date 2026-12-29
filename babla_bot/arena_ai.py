@@ -15,8 +15,12 @@ from .models import D, ZERO
 from .prompts import load_prompt, prompt_sha256
 
 VERSION = "spot-v1"
-PROMPT = load_prompt(VERSION)
-PROMPT_SHA256 = prompt_sha256(VERSION)
+try:
+    PROMPT = load_prompt(VERSION)
+except (OSError, ValueError):
+    # Reports and local stop supervision must survive a damaged installation.
+    PROMPT = ""
+PROMPT_SHA256 = hashlib.sha256(PROMPT.encode()).hexdigest()
 CONTEXT_SCHEMA_VERSION = "context-v1"
 
 # Mozg documents these values for reasoning_effort. Per-model availability is
@@ -66,7 +70,7 @@ def code_revision():
     """Deterministic hash of the local execution and decision code."""
     root = Path(__file__).parent
     digest = hashlib.sha256()
-    for name in ("arena.py", "arena_ai.py", "execution.py", "risk.py", "storage.py"):
+    for name in sorted(p.name for p in root.glob("*.py")):
         path = root / name
         if path.exists():
             digest.update(name.encode("utf-8") + b"\0" + path.read_bytes())
@@ -223,12 +227,25 @@ def _parse_decimal(value, *, positive=False, nonnegative=False):
     return number
 
 
+def messages(context):
+    return [{"role": "system", "content": PROMPT}, {"role": "user", "content": context}]
+
+
+def input_bound(context):
+    return len((PROMPT + context).encode("utf-8")) + 64
+
+
+def schema_digest():
+    keys = [sorted(_CONTEXT_KEYS), sorted(_MARKET_KEYS), sorted(_ALLOWED_ACTIONS)]
+    return hashlib.sha256(json.dumps(keys, separators=(",", ":")).encode()).hexdigest()
+
+
 def validate_context(context):
     """Closed, explicit schema for every model request; no free-form text."""
     if not isinstance(context, str) or len(context) > 512_000:
         raise ValueError("Некорректный контекст")
     try:
-        value = json.loads(context)
+        value = json.loads(context, object_pairs_hook=_unique_fields)
     except Exception:
         raise ValueError("Некорректный JSON контекста") from None
     if not isinstance(value, dict) or set(value) != _CONTEXT_KEYS:
@@ -265,7 +282,8 @@ def validate_context(context):
     _parse_decimal(value["buy_limit_usdt"], nonnegative=True)
     _parse_decimal(value["fee_rate"], positive=True)
     _parse_decimal(value["slippage_bps"], positive=True)
-    if value["last_action"] is not None and value["last_action"] not in _ALLOWED_ACTIONS:
+    if value["last_action"] is not None and (not isinstance(value["last_action"], str)
+            or value["last_action"] not in _ALLOWED_ACTIONS):
         raise ValueError("Недопустимый last_action в контексте")
     return value
 
@@ -287,7 +305,7 @@ def _normalize_usage(usage, context, tokens):
         return None, None, None, None
     if inputs == 0 or total != inputs + outputs:
         return None, None, None, None
-    max_input = len((PROMPT + context).encode("utf-8")) + 64
+    max_input = input_bound(context)
     if inputs > max_input or outputs > tokens:
         return None, None, None, None
     details = _usage_value(usage, "prompt_tokens_details")
@@ -350,6 +368,8 @@ class Provider:
 
     async def __call__(self, context):
         validate_context(context)
+        if not PROMPT or prompt_sha256(VERSION) != PROMPT_SHA256:
+            raise ValueError("Недостоверный промпт")
         return await self.complete(context, self.timeout, self.tokens)
 
     async def complete(self, context, timeout, tokens, *, mock_transport=None):
@@ -386,13 +406,11 @@ class Provider:
 
         if self.name == "mozg":
             params = mozg_request(self.model, tokens, self.reasoning_effort)
-            params["messages"] = [{"role": "system", "content": PROMPT},
-                                  {"role": "user", "content": context}]
+            params["messages"] = messages(context)
         elif self.name == "openai":
             params = {
                 "model": self.model,
-                "messages": [{"role": "system", "content": PROMPT},
-                             {"role": "user", "content": context}],
+                "messages": messages(context),
                 "max_completion_tokens": tokens,
                 "response_format": {
                     "type": "json_schema",
@@ -415,8 +433,7 @@ class Provider:
         else:
             params = {
                 "model": self.model,
-                "messages": [{"role": "system", "content": PROMPT},
-                             {"role": "user", "content": context}],
+                "messages": messages(context),
                 "max_tokens": tokens,
                 "response_format": {"type": "json_object"},
                 "extra_body": {"thinking": {"type": self.thinking}},

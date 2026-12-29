@@ -15,7 +15,7 @@ CANDIDATE_FILES = {"spot-v2": "spot-v2.candidate.txt"}
 
 def load_prompt(version):
     spec = REGISTERED.get(version)
-    if spec is None:
+    if spec is None or spec.get("approved") is not True:
         raise ValueError("Незарегистрированная версия промпта: " + str(version))
     data = (DIRECTORY / spec["file"]).read_bytes()
     digest = hashlib.sha256(data).hexdigest()

@@ -10,7 +10,7 @@ import pytest
 from babla_bot import arena
 from babla_bot.arena_ai import Provider, Reply, Stub
 from babla_bot.cli import main
-from babla_bot.models import D, HOUR_MS
+from babla_bot.models import D, HOUR_MS, ZERO
 from tests.test_arena import advance, step
 
 
@@ -894,3 +894,149 @@ def test_rejected_response_keeps_consistent_charges(tmp_path, monkeypatch, statu
         assert not agent.db.orders() and row["action"] is None and len(calls) == 1
         assert row["request_id"] == "request-body-42" and D(row["cost"]) > 0
         assert row["reason"] == (f"provider:{status}" if status >= 400 else "invalid JSON/contract")
+
+
+@pytest.mark.parametrize("key,value", [
+    ("ARENA_GPT_REASONING_EFFORT", "high"), ("ARENA_GPT_MAX_OUTPUT_TOKENS", "256"),
+    ("ARENA_TIMEOUT_SECONDS", "20"), ("ARENA_GPT_CACHED_INPUT_USD_PER_M", "0.66"),
+    ("ARENA_DEEPSEEK_THINKING", "enabled"), ("ARENA_DEEPSEEK_MONTHLY_USDT", "5"),
+])
+def test_paid_profile_is_immutable_for_both_agents(tmp_path, monkeypatch, key, value):
+    calls = []
+    with real_lab(tmp_path, monkeypatch, handlers(gpt=responder(requests=calls))) as (
+            client, agents, cfg, stack):
+        step((client, agents, cfg))
+        manifest = agents[0].profile_path.read_text()
+        assert all(provider.key not in manifest for provider in cfg.providers.values())
+        assert len(calls) == 1
+        stack.close()
+        changed = make_config({key: value})
+        changed.providers["gpt"] = cfg.providers["gpt"]
+        with ExitStack() as reopened:
+            agent = arena.Agent(reopened, changed, "gpt", False)
+            advance(client)
+            step((client, [agent], changed))
+            assert agent.profile_error and agent.report()["requested"] == 1
+            assert len(calls) == 1 and agent.profile_path.read_text() == manifest
+
+
+@pytest.mark.parametrize("route", ["openai", "deepseek", "mozg"])
+def test_profile_messages_and_credentials_only_reach_intended_sdk(tmp_path, monkeypatch, caplog,
+                                                                capsys, route):
+    from tests import test_arena_mozg as mozg
+
+    seen = []
+
+    def paid(request):
+        seen.append((request.headers, request.content))
+        body = json.loads(request.content)
+        payload = completion()
+        payload["model"] = body["model"]
+        if route == "mozg":
+            payload["mozg"] = dict(credits_spent=2, header="foreign-canary")
+        return httpx2.Response(200, json=payload)
+
+    lab = mozg.real_lab if route == "mozg" else real_lab
+    index = int(route == "deepseek")
+    routes = {("deepseek" if index else "gpt"): paid}
+    with lab(tmp_path, monkeypatch, routes) as (client, agents, cfg, stack):
+        for key in ("OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "OPENAI_ADMIN_KEY",
+                    "OPENAI_CUSTOM_HEADERS", "BYBIT_DEMO_API_KEY", "BYBIT_LIVE_API_SECRET",
+                    "BOT_API_KEY", "HTTPS_PROXY"):
+            monkeypatch.setenv(key, "foreign-canary")
+        target = agents[index]
+        step((client, [target], cfg))
+        assert len(seen) == 1
+        headers, body = seen[0]
+        assert headers["authorization"] == "Bearer " + target.provider.key
+        assert agents[1 - index].provider.key not in str((headers, body))
+        assert json.loads(body)["messages"] == arena.arena_ai.messages(target.context)
+        assert "foreign-canary" not in str((dict(headers), body))
+        assert "foreign-canary" not in str(tuple(target.sql.execute("SELECT * FROM decisions").fetchone()))
+        assert "foreign-canary" not in caplog.text + capsys.readouterr().out
+        assert arena.os.environ["BYBIT_LIVE_API_SECRET"] == "foreign-canary"
+        assert arena.os.environ["OPENAI_PROJECT_ID"] == "foreign-canary"
+
+
+def test_budget_profile_binding_blocks_foreign_identity(tmp_path, monkeypatch):
+    """L3: бюджетный журнал привязывает эксперимент+агент к отпечатку ключа,
+    провайдеру и модели; чужой профиль под тем же экспериментом блокирует резерв."""
+    from contextlib import closing
+
+    cfg = make_config()
+    key = cfg.key_ids["gpt"]
+    profile = cfg.real["gpt"]
+
+    def reserve(fingerprint, experiment, candle, prof):
+        budget = arena.arena_budget.Budget()
+        with closing(budget.db):
+            return budget.reserve(fingerprint, experiment, "gpt", "public", candle,
+                                  prof, D("0.01"))
+
+    call, reason = reserve(key, "exp-alpha", 1, profile)
+    assert reason == "pending" and call
+    # Остаток по первому вызову подтверждается оператором — и только после этого
+    # ключ разблокирован для новых экспериментов (L2-интерлок).
+    budget = arena.arena_budget.Budget()
+    with closing(budget.db):
+        budget.record(call, D("0.01"), "req-1")
+    # Новый эксперимент того же агента ведёт свою запись и не блокируется.
+    call_b, reason_b = reserve(key, "exp-beta", 2, profile)
+    assert reason_b == "pending" and call_b != call
+    # Тот же эксперимент и агент с другим ключом — конфликт профиля, резерв отказан.
+    other = make_config({"OPENAI_API_KEY": "sk-test-openai-other-01"})
+    call_c, reason_c = reserve(other.key_ids["gpt"], "exp-alpha", 3, other.real["gpt"])
+    assert reason_c == "profile changed" and call_c is None
+
+
+def test_l4_buy_is_admitted_only_by_both_snapshots(tmp_path, monkeypatch):
+    """L4: BUY допустим только если и исходный, и актуальный снимки позволяют
+    покупку; отказ по текущему снимку не создаёт заявки, бюджет не увеличивается."""
+    from contextlib import ExitStack
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(arena.os.environ):
+        if k.startswith("ARENA_"):
+            monkeypatch.delenv(k)
+    cfg = arena.Config({"ARENA_EXPERIMENT_ID": "l4", "ARENA_INITIAL_BALANCE": "10"})
+    client = arena.Recording()
+    original = arena.size_buy
+    remaining = iter([D("6")])
+
+    def sizing(state, price, instrument, settings, spread_bps=ZERO, max_notional=None):
+        try:
+            return next(remaining)
+        except StopIteration:
+            raise arena.RiskRejected("текущий снимок не допускает покупку")
+
+    monkeypatch.setattr(arena, "size_buy", sizing)
+    with ExitStack() as stack:
+        gpt = arena.Agent(stack, cfg, "gpt", False)
+        gpt.provider = Stub("BUY")
+        step((client, [gpt], cfg))
+        assert not gpt.db.orders() and not gpt.db.executed_orders()
+        assert gpt.report()["last_reason"] and "не допускает" in gpt.report()["last_reason"]
+        # Когда оба снимка допускают, покупка исполняется.
+        monkeypatch.setattr(arena, "size_buy", original)
+        advance(client)
+        step((client, [gpt], cfg))
+        assert gpt.db.portfolio().btc > 0 and gpt.db.orders()[0]["status"] == "Filled"
+
+
+@pytest.mark.parametrize("flag", ["ARENA_DISABLED_AGENTS", "ARENA_BLOCK_ENTRIES"])
+def test_paid_switches_limit_calls_or_buys_and_preserve_exit(tmp_path, monkeypatch, flag):
+    calls = []
+    lab = real_lab(tmp_path, monkeypatch,
+                   handlers(gpt=responder('{"action":"BUY"}', requests=calls)),
+                   {flag: "1" if flag.endswith("ENTRIES") else "gpt"})
+    with lab as (client, agents, cfg, stack):
+        step((client, agents, cfg))
+        gpt, deep = agents
+        assert not gpt.db.orders() and deep.report()["requested"] == 1
+        if flag.endswith("ENTRIES"):
+            assert len(calls) == 1 and gpt.report()["last_reason"] == "entries blocked"
+            assert json.loads(gpt.context)["buy_limit_usdt"] == "0"
+            assert gpt.report()["api_known_usdt"] > 0
+        else:
+            assert calls == [] and gpt.report()["requested"] == 0
+            assert gpt.report()["last_reason"] == "agent disabled"

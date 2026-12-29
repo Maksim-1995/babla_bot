@@ -17,6 +17,8 @@ def parser():
     arena.add_argument("--public", action="store_true", help="Публичные данные Bybit")
     arena.add_argument("--once", action="store_true")
     arena.add_argument("--report", action="store_true")
+    arena.add_argument("--protect-only", action="store_true",
+                       help="Только сопровождение прежних Paper-позиций без вызовов моделей")
     for mode in ("paper", "demo", "live"):
         command = sub.add_parser(mode, help=f"Запуск режима {mode}")
         command.add_argument("--budget", type=D, help="Начальный капитал 0..10 USDT (верхняя граница включительно)")

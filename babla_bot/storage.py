@@ -36,6 +36,14 @@ class ProcessLock:
 
 
 class Storage:
+    @classmethod
+    def open_report(cls, path):
+        """Read a historical ledger without running schema upgrades or recovery."""
+        db = cls.__new__(cls)
+        db.conn = sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro", uri=True)
+        db.conn.row_factory = sqlite3.Row
+        return db
+
     def __init__(self, path, mode, initial_capital):
         initial_capital = D(initial_capital)
         if not ZERO < initial_capital <= 10:
