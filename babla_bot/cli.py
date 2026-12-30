@@ -26,6 +26,8 @@ def parser():
     actions.add_argument("--report", action="store_true")
     actions.add_argument("--protect-only", action="store_true")
     actions.add_argument("--test-side", choices=("BUY", "SELL"))
+    actions.add_argument("--close-position", action="store_true",
+                         help="Однократный защитный выход SELL существующей Demo-позиции")
     demo.add_argument("--resume-entries", action="store_true")
     demo.add_argument("--once", action="store_true")
     demo.add_argument("--seconds", type=int, default=3600)

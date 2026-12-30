@@ -14,12 +14,12 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 from . import arena
-from .config import Settings
+from .config import RISK_ENV, Settings
 from .exchange import ExchangeError
-from .execution import (SubmissionAborted, TradingHalt, _link, create_private_executor,
+from .execution import (Executor, SubmissionAborted, TradingHalt, _link, create_private_executor,
                         refresh_dust, validate_private_settings)
-from .models import D, HOUR_MS
-from .risk import RiskRejected, check_buy_exit
+from .models import D, HOUR_MS, ZERO
+from .risk import RiskRejected, check_buy_exit, sell_quantity
 from .runner import MarketDataError, ProtectionWatchdog
 from .storage import ProcessLock, Storage
 
@@ -240,6 +240,123 @@ async def session(agent, stopped, watchdog, once):
             await asyncio.sleep(1)
 
 
+def _close_settings(env, experiment):
+    """Настройки для однократного закрытия Demo-позиции.
+
+    РежиDemo, ключи только из .env.llm-demo, риск берётся из сохранённого профиля
+    эксперимента (даже если code_revision кода уже изменился после сохранения профиля).
+    Не требует платных LLM-вызовов и не реализует Live Trading.
+    """
+    key = (env.get("BYBIT_DEMO_API_KEY") or "").strip()
+    secret = (env.get("BYBIT_DEMO_API_SECRET") or "").strip()
+    if (not key or not secret or key == secret
+            or key == os.getenv("BYBIT_LIVE_API_KEY")
+            or secret == os.getenv("BYBIT_LIVE_API_SECRET")):
+        raise ValueError("Для Demo нужны независимые ключи")
+    try:
+        capital = D(env.get("BOT_INITIAL_CAPITAL_USDT", "10"))
+    except (ValueError, ArithmeticError):
+        raise ValueError("Проверьте BOT_INITIAL_CAPITAL_USDT") from None
+    if not ZERO < capital <= D("10"):
+        raise ValueError("Начальный капитал должен быть больше 0 и не более 10 USDT")
+    profile_path = state_path(experiment).parent / "profile.json"
+    if not profile_path.is_file():
+        raise ValueError("Нет сохранённого профиля Demo")
+    saved = json.loads(profile_path.read_text(encoding="utf-8"))
+    if saved.get("experiment") != experiment or saved.get("source") != "demo":
+        raise ValueError("Чужой профиль Demo")
+    risk = saved.get("risk") or {}
+    defaults = Settings()
+    kwargs = {"mode": "demo", "initial_capital": capital, "api_key": key, "api_secret": secret}
+    kwargs["max_position_usdt"] = type(getattr(defaults, "max_position_usdt"))(
+        risk.get("max_position_usdt", min(capital * D("0.95"), Settings.max_position_usdt)))
+    for name in RISK_ENV:
+        if name == "max_position_usdt":
+            continue
+        if name in risk:
+            kwargs[name] = type(getattr(defaults, name))(risk[name])
+    return Settings(**kwargs)
+
+
+def close_position(settings, storage, client, executor, *, confirm_demo):
+    """Однократный защитный выход SELL существующей Demo-позиции.
+
+    Только Demo, только по явному подтверждению оператора. Продаёт исключительно BTC бота
+    (не fondos владельца), не снимает блокировку входов, не ослабляет проверки риска:
+    полная сверка кошелька, sell_quantity с резервом комиссии, фильтры и шаги биржи,
+    учёт остаточной пыли. Заявка и исполнения пишутся в существующий журнал Storage.
+    Повторная продажа после таймаута/рестарта исключается через exit_pending и pending-ордер.
+    """
+    if settings.mode != "demo":
+        raise ValueError("Закрытие позиции доступно только в Bybit Demo")
+    if not confirm_demo:
+        raise ValueError("Требуется явное подтверждение оператором (--confirm-demo)")
+    state = storage.portfolio()
+    if state.btc <= ZERO:
+        print("Позиции BTC нет; закрывать нечего.")
+        return None
+    if storage.get_meta("exit_pending") == "1":
+        raise TradingHalt("Выход уже ожидает исполнения; повторная продажа запрещена")
+    if storage.pending_orders():
+        raise TradingHalt("Есть незавершённая заявка; повторная отправка запрещена")
+    executor.recover()
+    covered = executor.reconcile()  # полная сверка кошелька; остановка при расхождении
+    quote = client.get_quote()
+    instrument = client.get_instrument()
+    sellable = sell_quantity(state.btc, quote.bid, instrument, settings.fee_rate,
+                             reserve_base_fee=True)
+    if sellable is None:
+        storage.save_portfolio(state, exit_pending=False)
+        refresh_dust(storage, state.btc, quote.bid, instrument, settings.fee_rate)
+        raise TradingHalt("Остаток BTC меньше минимума продажи; требуется ручная сверка")
+    if D(sellable) > covered:
+        raise TradingHalt("Кошелёк не покрывает продажу с резервом комиссии")
+    storage.save_portfolio(state, exit_pending=True)
+    timestamp = client.server_time()
+    link = _link(storage, "Sell", timestamp)
+
+    def guard(checked_side, checked_qty):
+        if checked_side != "Sell" or D(checked_qty) != D(sellable):
+            raise SubmissionAborted("намерение продажи изменилось")
+        fresh_inst = client.get_instrument()
+        fresh_q = client.get_quote()
+        fresh_ms = client.server_time()
+        cur = storage.portfolio()
+        if (cur.cash, cur.btc, cur.cost_basis) != (state.cash, state.btc, state.cost_basis):
+            raise SubmissionAborted("позиция изменилась после решения")
+        allowed = sell_quantity(cur.btc, fresh_q.bid, fresh_inst, settings.fee_rate,
+                                reserve_base_fee=True)
+        if allowed is None or D(sellable) > allowed:
+            raise SubmissionAborted("доступный объём продажи уменьшился")
+        # before_post устанавливается внутри guard, т.к. submit сбрасывает его в None
+        # перед финальной проверкой (см. Executor.submit).
+        executor.before_post = before_post
+        return D(sellable), fresh_ms, fresh_inst, fresh_q
+
+    def before_post():
+        pending = storage.pending_orders()
+        if (len(pending) != 1 or pending[0]["link"] != link
+                or pending[0]["status"] != "Prepared"):
+            raise SubmissionAborted("заявка изменилась перед отправкой")
+
+    executor.guard = guard
+    try:
+        executor.submit("Sell", sellable, timestamp)
+    except SubmissionAborted:
+        storage.save_portfolio(state, exit_pending=False)
+        raise
+    finally:
+        executor.guard = None
+        executor.before_post = None
+    state = storage.portfolio()
+    dust_blocks = refresh_dust(storage, state.btc, quote.bid, instrument, settings.fee_rate)
+    if state.btc <= ZERO or not dust_blocks:
+        storage.save_portfolio(state, exit_pending=False)
+    print(f"Закрыта позиция: заявка {link}; BTC={state.btc}; cash_usdt={state.cash}; "
+          f"block_entries={storage.get_meta('block_entries')}")
+    return link
+
+
 def summary(db):
     p = db.portfolio()
     return dict(btc=p.btc, cash_usdt=p.cash, cost_basis_usdt=p.cost_basis, pending=db.pending_orders(),
@@ -268,6 +385,23 @@ def run(args):
                                   block_file=(path.parent / "BLOCK_ENTRIES").exists(),
                                   orders=db.orders(), fills=[dict(r) for r in db.conn.execute("SELECT * FROM fills")],
                                   realized_pnl=db.portfolio().realized_pnl), default=str, indent=2))
+            return 0
+        if args.close_position:
+            if not args.confirm_demo:
+                raise ValueError("Закрытие Demo-позиции требует --confirm-demo")
+            env = dotenv_values(".env.llm-demo", interpolate=False)
+            settings = _close_settings(env, args.experiment)
+            storage = Storage(path, "demo", settings.initial_capital)
+            stack.callback(storage.close)
+            # Целостность сохранённого профиля (защита некодовая, не зависит от code_revision).
+            profile_sha = storage.get_meta("profile_sha256")
+            if profile_sha:
+                profile_path = path.parent / "profile.json"
+                if arena.digest(profile_path.read_text(encoding="utf-8")) != profile_sha:
+                    raise ValueError("Сохранённый профиль Demo повреждён")
+            client, executor, _ = create_private_executor(settings, storage)
+            close_position(settings, storage, client, executor,
+                           confirm_demo=args.confirm_demo)
             return 0
         if not args.confirm_demo or not 1 <= args.seconds <= 3600:
             raise ValueError("Требуются --confirm-demo и срок 1..3600 секунд")

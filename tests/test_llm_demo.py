@@ -121,6 +121,103 @@ def test_stop_without_provider(lab):
     assert agent.sql.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 1
 
 
+@pytest.fixture
+def filled_demo_cycle(lab):
+    client, start, stack = lab
+    client.balance["USDT"] = D(50000)
+    agent = start(test="BUY")
+    agent.reconcile()
+    db = agent.db
+    baseline = db.get_meta("wallet_baseline")
+    now = client.server_time()
+    for side, qty, price, value, fee, coin, btc, usdt in [
+        ("Buy", "0.000194194395954728", "48807.6", "9.4781624", "0.000000194194395954",
+         "BTC", "1.000194", "49990.5218376"),
+        ("Sell", "0.000193", "49091.8", "9.4747174", "0.0094747174",
+         "USDT", "1.000001", "49999.98708028"),
+    ]:
+        buy = side == "Buy"
+        size = value if buy else qty
+        if not buy:
+            db.halt("wallet")
+            db.set_meta("exit_pending", "1")
+        db.reserve_order(side, side, D(size), now)
+        client.remote[side] = dict(
+            orderLinkId=side, orderId=side, symbol="BTCUSDT", side=side,
+            marketUnit="quoteCoin" if buy else "baseCoin", qty=size,
+            orderStatus="Filled", cumExecQty=qty, cumExecValue=value)
+        client.executions[side] = [Fill(side, side, side, D(qty), D(price), D(fee),
+                                        coin, now, D(value), side, "BTCUSDT")]
+        client.balance = {"BTC": D(btc), "USDT": D(usdt)}
+        client.wallet_usdt = D(usdt)
+        agent.executor.recover()
+        if buy:
+            assert agent.executor.reconcile() == D("0.000194")
+            assert db.portfolio().cash == D("0.5218376")
+        now += 1
+    assert db.get_meta("wallet_baseline") == baseline
+    stack.close()
+    return start(protect=True)
+
+
+def test_demo_sell_wallet_projection_and_dust_restart(filled_demo_cycle):
+    agent = filled_demo_cycle
+    db = agent.db
+    state = db.portfolio()
+    assert state.cash == D("9.9870802826")
+    assert state.btc == D("0.000001000201558774")
+    assert state.realized_pnl == D("0.035946586503921711916113166")
+    assert db.get_meta("exit_pending") == "1"
+    for _ in range(2):
+        tick(agent)
+        assert db.get_meta("exit_pending") == "0"
+        assert db.get_meta("block_entries") == "1"
+        assert db.get_meta("dust_warning") and not db.get_meta("wallet_warning")
+        assert not db.pending_orders() and not agent.client.placed
+        assert len(db.orders()) == 2 and db.portfolio().btc == state.btc
+        assert db.portfolio().cash == state.cash
+        assert agent.executor.covered_cash == D("9.98708028")
+
+
+@pytest.mark.parametrize("coin,amount", [
+    ("USDT", "49999.98708027"), ("USDT", "49999.987080279999"),
+    ("USDT", "49999.9870802825"), ("BTC", "1"),
+])
+def test_demo_sell_shortfall_keeps_exit_pending(filled_demo_cycle, coin, amount):
+    agent = filled_demo_cycle
+    agent.client.balance[coin] = D(amount)
+    agent.client.wallet_usdt = agent.client.balance["USDT"]
+    with pytest.raises(demo.TradingHalt, match="Кошелёк"):
+        tick(agent)
+    assert agent.db.get_meta("exit_pending") == "1"
+    assert not agent.client.placed
+
+
+def test_demo_sell_locked_usdt_cannot_look_like_projection(filled_demo_cycle):
+    agent = filled_demo_cycle
+    agent.client.wallet_usdt = D("49999.9870802826")
+    with pytest.raises(demo.TradingHalt, match="Кошелёк"):
+        tick(agent)
+    assert agent.db.get_meta("exit_pending") == "1"
+
+
+@pytest.mark.parametrize("change", ["live", "quote_step", "baseline", "active"])
+def test_demo_sell_projection_requires_verified_conditions(filled_demo_cycle, change):
+    agent = filled_demo_cycle
+    if change == "live":
+        agent.executor.settings = replace(agent.executor.settings, mode="live")
+    elif change == "quote_step":
+        agent.executor.instrument = replace(agent.executor.instrument, quote_step=D("0.000001"))
+    elif change == "baseline":
+        agent.db.set_meta("wallet_baseline", '{"BTC":"1","USDT":"49990.0000000001"}')
+    else:
+        agent.client.remote["Sell"]["orderStatus"] = "New"
+    with pytest.raises(demo.TradingHalt):
+        tick(agent)
+    assert agent.db.get_meta("exit_pending") == "1"
+    assert not agent.client.placed
+
+
 def test_rejected(lab):
     client, start, _ = lab
     client.status = "Rejected"

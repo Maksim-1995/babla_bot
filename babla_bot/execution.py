@@ -120,6 +120,7 @@ class Executor:
         self.fee_rate = D(fee_rate)
         self.instrument = instrument
         self.settings = settings or Settings()
+        self.covered_cash = ZERO
         self.guard = None
         self.before_post = None
 
@@ -206,6 +207,8 @@ class Executor:
             if qty > allowed:
                 raise SubmissionAborted("Размер покупки превышает актуальный лимит риска")
         covered_btc = self.reconcile()
+        if side == "Buy" and self.private and qty * (1 + self.fee_rate) > self.covered_cash:
+            raise SubmissionAborted("Кошелёк не покрывает покупку с резервом комиссии")
         if side == "Sell" and self.private and qty * (1 + self.fee_rate) > covered_btc:
             raise SubmissionAborted("Кошелёк не покрывает продажу с резервом комиссии")
         if side == "Buy" and entries_blocked(self.settings, self.storage):
@@ -371,8 +374,28 @@ class Executor:
             if (whole_btc > ZERO and floor_step(baseline["BTC"], step) == baseline["BTC"]
                     and checked["BTC"] == projected):
                 expected["BTC"] = projected
+        # Demo reported eight wallet decimals after a single USDT-fee SELL.
+        # Require the exact raw wallet projection, never a reserve-induced gap.
+        unit = D("0.00000001")
+        if (self.settings.mode == "demo" and checked["USDT"] < expected["USDT"]
+                and self.instrument.qty_step == D("0.000001")
+                and self.instrument.quote_step == D("0.0000001")
+                and baseline["USDT"] == floor_step(baseline["USDT"], unit)
+                and checked["USDT"] == floor_step(expected["USDT"], unit)
+                and getattr(self.client, "wallet_usdt", None) == checked["USDT"]
+                and self.storage.rounding_remainder(self.instrument.qty_step, self.fee_rate)):
+            last = self.storage.conn.execute(
+                "SELECT order_link_id, fee, fee_coin FROM fills ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+            fee = D(last["fee"])
+            gross = state.cash + fee
+            if (last["fee_coin"] == "USDT" and fee > ZERO
+                    and len(self.storage.fill_ids(last["order_link_id"])) == 1
+                    and gross == floor_step(gross, unit)):
+                expected["USDT"] = floor_step(expected["USDT"], unit)
         if any(checked[coin] < expected[coin] for coin in expected):
             raise TradingHalt("Кошелёк не покрывает выделенные средства бота; требуется сверка")
+        self.covered_cash = min(state.cash, checked["USDT"] - baseline["USDT"])
         # An unexplained surplus may hide a ledger error, so it stops entries,
         # but the bot's own BTC is still covered and may be sold by the stop.
         warning = ("Кошелёк больше учёта бота; новые входы запрещены до сверки"

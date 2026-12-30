@@ -39,6 +39,7 @@ class BybitClient:
                       logging_level=logging.CRITICAL)
         self.mode = mode
         self._instrument = None
+        self.wallet_usdt = None
         self.public = HTTP(**common)
         self.private = None
         if mode != "paper":
@@ -131,6 +132,7 @@ class BybitClient:
         return sorted(candles, key=lambda candle: candle.timestamp)
 
     def balances(self):
+        self.wallet_usdt = None
         response = self._call("get_wallet_balance", private=True,
                               accountType="UNIFIED", coin="BTC,USDT")
         balances = {"BTC": ZERO, "USDT": ZERO}
@@ -158,6 +160,8 @@ class BybitClient:
             if min(available, *reserved) < ZERO:
                 raise ExchangeError("Отрицательный остаток или резерв кошелька; требуется сверка")
             balances[name] = available
+            if name == "USDT":
+                self.wallet_usdt = wallet
         if not seen:
             raise ExchangeError("Нет данных кошелька; требуется сверка")
         return balances

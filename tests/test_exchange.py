@@ -105,6 +105,7 @@ def test_wallet_subtracts_locked_margin_and_bonus_and_rejects_borrow(sdk):
     coin = dict(coin="USDT", walletBalance="20", locked="3", totalOrderIM="2", totalPositionIM="1", bonus="4", borrowAmount="0", spotBorrow="0")
     client.private.get_wallet_balance.return_value = ok({"list": [{"coin": [coin]}]})
     assert client.balances()["USDT"] == 10
+    assert client.wallet_usdt == 20
     coin["spotBorrow"] = "1"
     with pytest.raises(ExchangeError, match="заёмные"):
         client.balances()
