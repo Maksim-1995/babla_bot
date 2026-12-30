@@ -19,6 +19,16 @@ def parser():
     arena.add_argument("--report", action="store_true")
     arena.add_argument("--protect-only", action="store_true",
                        help="Только сопровождение прежних Paper-позиций без вызовов моделей")
+    demo = sub.add_parser("llm-demo", help="Один агент BTCUSDT в Bybit Demo Trading")
+    demo.add_argument("--experiment", required=True)
+    demo.add_argument("--confirm-demo", action="store_true")
+    actions = demo.add_mutually_exclusive_group()
+    actions.add_argument("--report", action="store_true")
+    actions.add_argument("--protect-only", action="store_true")
+    actions.add_argument("--test-side", choices=("BUY", "SELL"))
+    demo.add_argument("--resume-entries", action="store_true")
+    demo.add_argument("--once", action="store_true")
+    demo.add_argument("--seconds", type=int, default=3600)
     for mode in ("paper", "demo", "live"):
         command = sub.add_parser(mode, help=f"Запуск режима {mode}")
         command.add_argument("--budget", type=D, help="Начальный капитал 0..10 USDT (верхняя граница включительно)")
@@ -82,6 +92,9 @@ def main(argv=None):
     args = parser().parse_args(argv)
     command = args.command or "paper"
     try:
+        if command == "llm-demo":
+            from .llm_demo import run
+            return run(args)
         if command == "arena":
             from .arena import run
             return run(args)

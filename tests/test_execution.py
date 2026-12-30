@@ -554,6 +554,81 @@ def test_late_partial_fill_cannot_reset_new_utc_day(store):
     assert state.trades_today == 0 and state.btc == D(".00006")
 
 
+@pytest.fixture
+def demo_wallet():
+    from babla_bot.config import Settings
+    from babla_bot.execution import create_private_executor
+
+    client = FakeClient()
+    client.mode = "demo"
+    client.balance["USDT"] = D(50000)
+    db = Storage(":memory:", "demo", D(10))
+    try:
+        settings = Settings(mode="demo", api_key="dummy", api_secret="dummy")
+        _, executor, _ = create_private_executor(settings, db, client=client)
+        executor.reconcile()
+        db.reserve_order("buy", "Buy", D("9.4781624"), 1798628746715)
+        client.remote["buy"] = dict(
+            orderLinkId="buy", orderId="2381464984136977664", symbol="BTCUSDT",
+            side="Buy", marketUnit="quoteCoin", qty="9.4781624", orderStatus="Filled",
+            cumExecQty="0.000194194395954728", cumExecValue="9.4781624")
+        client.executions["buy"] = [Fill(
+            "1798525361522426477", "buy", "Buy", D("0.000194194395954728"), D("48807.6"),
+            D("0.000000194194395954"), "BTC", 1798628748851, D("9.4781624"),
+            "2381464984136977664", "BTCUSDT")]
+        client.balance = {"BTC": D("1.000194"), "USDT": D("49990.5218376")}
+        executor.recover()
+        yield executor
+    finally:
+        db.close()
+
+
+def test_demo_wallet_precision_and_repeated_recovery(demo_wallet):
+    db = demo_wallet.storage
+    baseline = db.get_meta("wallet_baseline")
+    db.halt("wallet")
+    for _ in range(2):
+        demo_wallet.recover()
+        assert demo_wallet.reconcile() == D("0.000194")
+        state = db.portfolio()
+        assert state.btc == D("0.000194000201558774")
+        assert state.cash == D("0.5218376") and state.cost_basis == D("9.4781624")
+        assert db.fill_ids("buy") == {"1798525361522426477"}
+        assert db.get_meta("wallet_baseline") == baseline
+        assert db.get_meta("block_entries") == "1" and not db.get_meta("wallet_warning")
+        assert not db.pending_orders() and not demo_wallet.client.placed
+
+
+@pytest.mark.parametrize("coin,amount", [
+    ("BTC", "1.000193"), ("BTC", "1.000193999999999999"),
+    ("BTC", "1.000194000201558773"), ("USDT", "49990.52183759"),
+])
+def test_demo_wallet_shortfall_still_halts(demo_wallet, coin, amount):
+    demo_wallet.client.balance[coin] = D(amount)
+    with pytest.raises(TradingHalt, match="Кошелёк"):
+        demo_wallet.reconcile()
+
+
+def test_demo_wallet_requires_confirmed_step_and_flags_surplus(demo_wallet):
+    demo_wallet.instrument = replace(demo_wallet.instrument, qty_step=D("0.00001"))
+    with pytest.raises(TradingHalt, match="Кошелёк"):
+        demo_wallet.reconcile()
+    demo_wallet.client.balance["BTC"] = D("1.000194000201558774")
+    assert demo_wallet.reconcile() == D("0.000194000201558774")
+    demo_wallet.client.balance["BTC"] += D("0.000000000000000001")
+    demo_wallet.reconcile()
+    assert demo_wallet.storage.get_meta("wallet_warning")
+
+
+def test_demo_sell_fee_cannot_use_unreported_fraction(demo_wallet):
+    # 0.000193 * (1 + fee) fits the ledger but exceeds credited BTC.
+    demo_wallet.fee_rate = D("0.005182")
+    demo_wallet.guard = lambda *_: pytest.fail("uncovered sale reached guard")
+    with pytest.raises(TradingHalt, match="Кошелёк"):
+        demo_wallet.submit("Sell", D("0.000193"), 1798628749000)
+    assert not demo_wallet.client.placed and not demo_wallet.storage.pending_orders()
+
+
 def test_wallet_preserves_owner_funds_and_blocks_unexplained_surplus(store):
     client = FakeClient()
     executor = Executor(client, store, D(5))

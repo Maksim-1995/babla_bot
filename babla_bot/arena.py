@@ -58,7 +58,7 @@ class RealAgentConfig:
 
 
 class Config:
-    def __init__(self, env):
+    def __init__(self, env, *, deepseek_only=False):
         def get(key, default=None):
             value = env.get("ARENA_" + key)
             return default if value is None else value
@@ -139,6 +139,8 @@ class Config:
         if self.mode == "stub":
             self.providers = {name: Stub(get(name.upper() + "_ACTION", action))
                               for name, action in (("gpt", "BUY"), ("deepseek", "HOLD"))}
+            if deepseek_only:
+                del self.providers["gpt"]
             return
 
         if text(env.get("ARENA_CONFIRM_PAID_LLM")) != PAID_CONFIRMATION:
@@ -149,6 +151,8 @@ class Config:
             "gpt": MOZG_SPEC if gpt_provider == "mozg" else OPENAI_SPEC,
             "deepseek": DEEPSEEK_SPEC,
         }
+        if deepseek_only:
+            del specs["gpt"]
         missing = []
         if not text(env.get("ARENA_USD_USDT_RATE")):
             missing.append("ARENA_USD_USDT_RATE")
@@ -278,7 +282,8 @@ def experiment_profile(cfg, source):
         if cfg.mode == "real":
             agents[name] = dict(**asdict(cfg.real[name]), **cfg.options[name])
         else:
-            agents[name] = dict(provider="stub", model="stub-" + provider.action,
+            action = "technical" if source == "demo" else provider.action
+            agents[name] = dict(provider="stub", model="stub-" + action,
                                 daily=cfg.daily, monthly=cfg.monthly, tokens=cfg.tokens)
         agents[name]["tariff"] = json.loads(cfg.tariff(name))
     risk = {key: getattr(cfg.settings, key) for key in RISK_ENV}
@@ -348,33 +353,14 @@ class Recording:
 
 class Agent:
     def __init__(self, stack, cfg, name, public, report=False):
-        self.cfg, self.name = cfg, name
-        self.s = cfg.settings
-        self.provider = cfg.providers[name]
-        self.acfg = cfg.real.get(name) if cfg.mode == "real" else None
-        if self.acfg is None:
-            self.model = "stub-" + self.provider.action
-            validate(encode({"action": self.provider.action}))
-        else:
-            self.model = self.acfg.model
-        self.reservation = None
-        self.stopped = asyncio.Event()
-        self.protection_only = getattr(cfg, "protection_only", False)
-        self.deadline = 0
-        self.source = "public" if public else "recording"
+        self._configure(cfg, name, public)
         path = Path("data/arena") / cfg.experiment / self.source / name / "paper.sqlite3"
         if path.resolve() != path.absolute() or (path.exists() and path.stat().st_nlink != 1):
             raise ValueError("Путь состояния Arena не изолирован")
         if (report or self.protection_only) and not path.exists():
             raise ValueError("Нет данных Arena")
         self.root = path.parents[2]
-        self.profile_path = self.root / "profile.json"
-        self.profile_error = None
-        self.proposed = experiment_profile(cfg, self.source)
-        self.profile_id = digest(self.proposed)
-        self.initial_timeout = cfg.timeout
-        self.ledger_window = cfg.count
-        self.approved_config = json.loads(self.proposed)
+        self._profile(cfg)
         existing = path.exists()
         if existing:
             # Inspect the original capital and identity before opening a writable connection.
@@ -449,6 +435,9 @@ class Agent:
         # Historical databases without an approved profile need only stop supervision.
         if self.profile_error and existing:
             return
+        self._decisions()
+
+    def _decisions(self):
         with self.sql:
             self.sql.execute("""CREATE TABLE IF NOT EXISTS decisions(
                 experiment TEXT, agent TEXT, candle INTEGER, day TEXT, context TEXT,
@@ -471,6 +460,31 @@ class Agent:
             self.sql.execute("""UPDATE decisions SET reason=COALESCE(
                 (SELECT status FROM orders WHERE orders.link=decisions.link),'interrupted')
                 WHERE reason IN ('ready','submitting')""")
+
+    def _configure(self, cfg, name, public):
+        self.cfg, self.name = cfg, name
+        self.s = cfg.settings
+        self.provider = cfg.providers[name]
+        self.acfg = cfg.real.get(name) if cfg.mode == "real" else None
+        if self.acfg is None:
+            self.model = "stub-" + self.provider.action
+            validate(encode({"action": self.provider.action}))
+        else:
+            self.model = self.acfg.model
+        self.reservation = None
+        self.stopped = asyncio.Event()
+        self.protection_only = getattr(cfg, "protection_only", False)
+        self.deadline = 0
+        self.source = "public" if public else "recording"
+
+    def _profile(self, cfg):
+        self.profile_path = self.root / "profile.json"
+        self.profile_error = None
+        self.proposed = experiment_profile(cfg, self.source)
+        self.profile_id = digest(self.proposed)
+        self.initial_timeout = cfg.timeout
+        self.ledger_window = cfg.count
+        self.approved_config = json.loads(self.proposed)
 
     def disabled(self):
         return (self.name in self.cfg.disabled_agents
@@ -714,7 +728,7 @@ class Agent:
                 reason = "usage exceeds profile"
             elif action == "BUY" and is_mozg and credits is None:
                 reason = "unknown credits"
-            elif action == "BUY" and not known:
+            elif (action == "BUY" or self.source == "demo") and not known:
                 reason = "unknown cost" if not is_mozg else "invalid usage"
             if reason != "ready":
                 action = None
@@ -754,12 +768,13 @@ class Agent:
         return sell_quantity(p.btc, worst, self.executor.instrument, self.s.fee_rate,
                              reserve_base_fee=True)
 
-    def check_signal(self, action, q, now):
+    def check_signal(self, action, q, now, *, reserved=None):
         if self.stopped.is_set():
             raise RiskRejected("stopped")
         if not self.compatible() or self.disabled():
             raise RiskRejected(self.profile_error or "agent disabled")
-        if self.db.pending_orders() or self.db.get_meta("wallet_warning"):
+        if (any(row["link"] != reserved for row in self.db.pending_orders())
+                or self.db.get_meta("wallet_warning")):
             raise RiskRejected("reconciliation required")
         if self.position != astuple(self.db.portfolio()):
             raise RiskRejected("position changed")
@@ -774,7 +789,7 @@ class Agent:
                 or now - self.initial_ms > 15_000 or time.monotonic() > self.deadline
                 or q.timestamp < self.initial_quote_ms or abs(now - q.timestamp) > 15_000
                 or abs(now - self.initial_quote_ms) > 15_000
-                or (self.source == "public" and (abs(time.time() * 1000 - q.timestamp) > 15_000
+                or (self.source in ("public", "demo") and (abs(time.time() * 1000 - q.timestamp) > 15_000
                     or int(time.time() * 1000) // HOUR_MS != self.initial_ms // HOUR_MS))):
             raise RiskRejected("expired")
         if self.original != self.executor.instrument:
@@ -827,23 +842,7 @@ class Agent:
                 if self.stopped.is_set():
                     raise RiskRejected("stopped")
 
-            def guard(checked_side, checked_qty):
-                if self.stopped.is_set():
-                    raise SubmissionAborted("stopped")
-                if not stop:
-                    self.check_signal(action, q, now)
-                elif (self.db.pending_orders() or self.db.get_meta("wallet_warning")
-                      or astuple(p) != astuple(self.db.portfolio())):
-                    raise SubmissionAborted("reconciliation required")
-                if side != checked_side or qty != checked_qty:
-                    raise SubmissionAborted("order changed")
-                return qty, now, inst, q
-
-            self.executor.guard = guard
-            try:
-                link = self.executor.submit(side, qty, now, q)
-            finally:
-                self.executor.guard = None
+            link, status = self._submit(side, qty, now, q, stop, p, inst)
         except (RiskRejected, SubmissionAborted) as exc:
             if stop:
                 self.db.set_meta("stop_rejection", str(exc))
@@ -851,8 +850,30 @@ class Agent:
                 self.finish(str(exc))
             return
         if not stop:
-            self.finish("Filled", link)
+            self.finish(status, link)
         self.mark(q, now)
+
+    def _submit(self, side, qty, now, q, stop, p, inst):
+        action = side.upper()
+
+        def guard(checked_side, checked_qty):
+            if self.stopped.is_set():
+                raise SubmissionAborted("stopped")
+            if not stop:
+                self.check_signal(action, q, now)
+            elif (self.db.pending_orders() or self.db.get_meta("wallet_warning")
+                  or astuple(p) != astuple(self.db.portfolio())):
+                raise SubmissionAborted("reconciliation required")
+            if side != checked_side or qty != checked_qty:
+                raise SubmissionAborted("order changed")
+            return qty, now, inst, q
+
+        self.executor.guard = guard
+        try:
+            link = self.executor.submit(side, qty, now, q)
+        finally:
+            self.executor.guard = None
+        return link, "Filled"
 
     def protect(self, q, now):
         self.mark(q, now)

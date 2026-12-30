@@ -205,7 +205,9 @@ class Executor:
                 raise TradingHalt("Котировка недостоверна: " + str(exc)) from None
             if qty > allowed:
                 raise SubmissionAborted("Размер покупки превышает актуальный лимит риска")
-        self.reconcile()
+        covered_btc = self.reconcile()
+        if side == "Sell" and self.private and qty * (1 + self.fee_rate) > covered_btc:
+            raise SubmissionAborted("Кошелёк не покрывает продажу с резервом комиссии")
         if side == "Buy" and entries_blocked(self.settings, self.storage):
             raise SubmissionAborted(self.storage.get_meta("wallet_warning") or "Новые входы запрещены")
         if not self.storage.reserve_order(link, side, qty, timestamp):
@@ -315,6 +317,7 @@ class Executor:
                 raise TradingHalt(str(exc)) from None
 
     def reconcile(self):
+        """Check wallet coverage and return BTC backed by both ledger and wallet."""
         known = {order["link"]: order for order in self.storage.orders()}
         for remote in self.client.open_orders():
             if not isinstance(remote, dict) or remote.get("orderLinkId") not in known:
@@ -358,6 +361,16 @@ class Executor:
             except Exception:
                 raise TradingHalt("Повреждена привязка средств кошелька; требуется сверка") from None
         expected = {"BTC": baseline["BTC"] + state.btc, "USDT": baseline["USDT"] + state.cash}
+        # Demo BTCUSDT reported the net fill only in whole basePrecision units.
+        # Match that exact projection without rounding the owner's funds or fills.
+        if (self.settings.mode == "demo" and self.instrument.qty_step == D("0.000001")
+                and checked["BTC"] < expected["BTC"]):
+            step = self.instrument.qty_step
+            whole_btc = floor_step(state.btc, step)
+            projected = baseline["BTC"] + whole_btc
+            if (whole_btc > ZERO and floor_step(baseline["BTC"], step) == baseline["BTC"]
+                    and checked["BTC"] == projected):
+                expected["BTC"] = projected
         if any(checked[coin] < expected[coin] for coin in expected):
             raise TradingHalt("Кошелёк не покрывает выделенные средства бота; требуется сверка")
         # An unexplained surplus may hide a ledger error, so it stops entries,
@@ -368,6 +381,7 @@ class Executor:
             self.storage.set_meta("wallet_warning", warning)
             if warning:
                 print(warning)
+        return min(state.btc, checked["BTC"] - baseline["BTC"])
 
 
 class PaperExecutor:
