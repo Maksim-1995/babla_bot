@@ -217,3 +217,16 @@ def test_direct_market_call_on_factory_client_cannot_skip_risk(sdk):
     with pytest.raises(PermissionError):
         client.place_market("Buy", D(6), "unapproved", D(5), before_post=Mock())
     client.private.place_order.assert_not_called()
+
+
+@pytest.mark.parametrize("uid", [None, 0, True, -1, "123", 123])
+def test_demo_uid_validation(sdk, uid):
+    client = demo_client()
+    request = client.private.get_api_key_information
+    request.return_value = ok({"userID": uid})
+    if type(uid) is int and uid > 0:
+        assert client.demo_uid() == uid
+    else:
+        with pytest.raises(ExchangeError):
+            client.demo_uid()
+    request.assert_called_once_with()

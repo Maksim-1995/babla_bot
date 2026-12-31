@@ -233,6 +233,9 @@ def test_cli_close_position_requires_confirm(monkeypatch, tmp_path):
     class StubClient:
         mode = "demo"
 
+        def demo_uid(self):
+            return 101
+
         def get_quote(self):
             return Quote(D("50000"), D("50001"), 1000)
 

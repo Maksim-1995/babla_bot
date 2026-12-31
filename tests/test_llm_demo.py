@@ -17,6 +17,9 @@ class Exchange(demo.arena.Recording, FakeClient):
     mode = "demo"
     status = "Filled"
 
+    def demo_uid(self):
+        return 101
+
     def __init__(self):
         demo.arena.Recording.__init__(self)
         FakeClient.__init__(self)
@@ -377,3 +380,109 @@ def test_stale_market_recheck(lab, monkeypatch):
     monkeypatch.setattr(agent.db, "reserve_order", stale)
     tick(agent)
     assert not client.placed and not agent.db.pending_orders()
+
+
+def gpt_env(**options):
+    from pathlib import Path
+    example = Path(__file__).resolve().parents[1] / "docs/llm_demo_gpt.env.example"
+    env = demo.dotenv_values(example, interpolate=False)
+    env.update(BYBIT_DEMO_API_KEY="gpt-demo-key", BYBIT_DEMO_API_SECRET="gpt-demo-secret",
+               MOZG_API_KEY="mozg-fake", ARENA_PROVIDER_MODE="real",
+               ARENA_CONFIRM_PAID_LLM=demo.arena.PAID_CONFIRMATION)
+    env.update(options)
+    return env
+
+
+@pytest.mark.parametrize("overrides", [
+    {"MOZG_BASE_URL": "https://example.org/v1"}, {"ARENA_GPT_DAILY_REQUESTS": "0"},
+    {"ARENA_GPT_PROVIDER": "openai"}, {"MOZG_MODEL": "openai/gpt-6-sol"},
+    {"MOZG_API_KEY": "gpt-demo-key"}, {"ARENA_GPT_REASONING_EFFORT": "high"},
+    {"ARENA_CONFIRM_PAID_LLM": ""}, {"LLM_DEMO_AGENT": "unknown"},
+    {"ARENA_EXPERIMENT_ID": "demo-other"}, {"BOT_INITIAL_CAPITAL_USDT": "11"},
+])
+def test_gpt_profile_restrictions(overrides):
+    with pytest.raises(ValueError):
+        demo.configure(gpt_env(**overrides), "demo-gpt-001")
+
+
+@pytest.mark.parametrize("options,expected", [
+    ({}, "Filled"),
+    ({"model": "wrong"}, "unapproved response model"),
+    ({"mozg": None}, "unknown credits"),
+])
+def test_parallel_demo(lab, monkeypatch, capsys, options, expected):
+    from tests.test_arena_mozg import responder as mozg_reply
+    client, start, stack = lab
+    deepseek = start()
+    second = Exchange()
+    monkeypatch.setattr(second, "demo_uid", lambda: 202)
+    cfg = demo.configure(gpt_env(), "demo-gpt-001")
+    assert set(cfg.providers) == {"gpt"}
+    requests = []
+    handler = mozg_reply('{"action":"BUY"}', requests=requests, **options)
+    cfg.providers["gpt"] = replace(cfg.providers["gpt"], transport=transport(handler))
+    gpt = demo.DemoAgent(stack, cfg, client=second)
+    tick(deepseek)
+    tick(gpt)
+    row = gpt.sql.execute("SELECT * FROM decisions").fetchone()
+    ds = deepseek.sql.execute("SELECT * FROM decisions").fetchone()
+    assert ds["cost"] and ds["credits_spent"] is None
+    assert row["context"] == ds["context"] and row["messages_sha256"] == ds["messages_sha256"]
+    assert row["reason"] == expected
+    assert requests[0]["model"] == "openai/gpt-6-luna"
+    assert row["cost"] is None and len(client.placed) == 1
+    assert len(second.placed) == int(expected == "Filled")
+    assert gpt.root != deepseek.root and gpt.profile_id != deepseek.profile_id
+    from contextlib import closing
+    with closing(demo.arena_budget.Budget().db) as journal:
+        assert {tuple(r) for r in journal.execute("SELECT agent,unit FROM calls")} == {
+            ("deepseek", "USDT"), ("gpt", "credits")}
+    stack.close()
+    capsys.readouterr()
+    assert main(["llm-demo", "--experiment", "demo-gpt-001", "--report"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["known_cost_usdt"] is None
+    assert report["unknown_cost_calls"] == 0
+    assert report["unknown_credits_calls"] == int(expected == "unknown credits")
+    if expected == "Filled":
+        assert D(report["known_credits_spent"]) == 7
+
+
+def test_wallet_and_experiment_locks(lab, monkeypatch):
+    client, start, stack = lab
+    start()
+    cfg = demo.configure(gpt_env(), "demo-gpt-001")
+    other = Exchange()
+    with ExitStack() as denied, pytest.raises(RuntimeError):
+        demo.DemoAgent(denied, cfg, client=other)
+    monkeypatch.setattr(other, "demo_uid", lambda: 202)
+    with ExitStack() as denied, pytest.raises(RuntimeError):
+        demo.DemoAgent(denied, demo.configure(gpt_env(ARENA_EXPERIMENT_ID="demo-one"),
+                                              "demo-one"), client=other)
+    stack.close()
+    with ExitStack() as allowed:
+        demo.DemoAgent(allowed, cfg, client=other)
+    assert not client.placed and not other.placed
+
+
+def test_cli_separate_demo_env(lab, monkeypatch):
+    from pathlib import Path
+    client, _, _ = lab
+    factory = demo.create_private_executor
+
+    def fake_factory(settings, db, **kwargs):
+        assert settings.api_key == "gpt-demo-key"
+        return factory(settings, db, client=client)
+
+    monkeypatch.setattr(demo, "create_private_executor", fake_factory)
+    env = gpt_env(ARENA_PROVIDER_MODE="stub")
+    Path(".env.llm-demo.gpt").write_text("\n".join(f"{key}={value}" for key, value in env.items()))
+    args = ["llm-demo", "--experiment", "demo-gpt-001", "--env-file", ".env.llm-demo.gpt",
+            "--confirm-demo", "--test-side", "BUY"]
+    with demo.ProcessLock("data/llm-demo/session.lock"):
+        assert main(args) == 2
+    assert not client.placed
+    assert main(args) == 0
+    assert len(client.placed) == 1
+    profile = json.loads(demo.state_path("demo-gpt-001").with_name("profile.json").read_text())
+    assert set(profile["agents"]) == {"gpt"}

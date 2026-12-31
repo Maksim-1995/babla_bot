@@ -15,15 +15,16 @@ TERMINAL_STATUSES = {"Filled", "Cancelled", "Rejected", "Deactivated", "Partiall
 
 
 class ProcessLock:
-    def __init__(self, path):
+    def __init__(self, path, *, shared=False):
         self.path = Path(path)
+        self.operation = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         self.file = None
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.file = self.path.open("a+")
         try:
-            fcntl.flock(self.file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(self.file.fileno(), self.operation | fcntl.LOCK_NB)
         except BlockingIOError:
             self.file.close()
             raise RuntimeError("Другой экземпляр бота уже использует это состояние") from None

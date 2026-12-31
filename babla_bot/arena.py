@@ -58,7 +58,7 @@ class RealAgentConfig:
 
 
 class Config:
-    def __init__(self, env, *, deepseek_only=False):
+    def __init__(self, env, *, only_agent=None):
         def get(key, default=None):
             value = env.get("ARENA_" + key)
             return default if value is None else value
@@ -139,8 +139,8 @@ class Config:
         if self.mode == "stub":
             self.providers = {name: Stub(get(name.upper() + "_ACTION", action))
                               for name, action in (("gpt", "BUY"), ("deepseek", "HOLD"))}
-            if deepseek_only:
-                del self.providers["gpt"]
+            if only_agent is not None:
+                self.providers = {only_agent: self.providers[only_agent]}
             return
 
         if text(env.get("ARENA_CONFIRM_PAID_LLM")) != PAID_CONFIRMATION:
@@ -151,8 +151,8 @@ class Config:
             "gpt": MOZG_SPEC if gpt_provider == "mozg" else OPENAI_SPEC,
             "deepseek": DEEPSEEK_SPEC,
         }
-        if deepseek_only:
-            del specs["gpt"]
+        if only_agent is not None:
+            specs = {only_agent: specs[only_agent]}
         missing = []
         if not text(env.get("ARENA_USD_USDT_RATE")):
             missing.append("ARENA_USD_USDT_RATE")

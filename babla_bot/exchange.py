@@ -67,6 +67,16 @@ class BybitClient:
                     ) from None
                 time.sleep(min(2 ** attempt, 4))
 
+    def demo_uid(self):
+        if self.mode != "demo":
+            raise ExchangeError("Требуется Bybit Demo")
+        response = self._call("get_api_key_information", private=True)
+        result = response.get("result")
+        uid = result.get("userID") if isinstance(result, dict) else None
+        if type(uid) is not int or uid <= 0:
+            raise ExchangeError("Bybit не подтвердил UID Demo")
+        return uid
+
     def server_time(self):
         response = self._call("get_server_time")
         if response.get("time") is not None:

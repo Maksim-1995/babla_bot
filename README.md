@@ -387,3 +387,7 @@ BTC Hold показывает теоретическую покупку на в�
 запрещены. Архитектура, тарифы, прогноз и ограничения описаны в
 [docs/llm_integration_report.md](docs/llm_integration_report.md) и
 [docs/mozg_integration_report.md](docs/mozg_integration_report.md).
+
+## Два агента на Bybit Demo
+
+Команда `llm-demo` выбирает один профиль из файла `--env-file`. DeepSeek Flash и GPT-6 Luna через MOZG можно запустить в двух терминалах с разными ID экспериментов и разными Demo UID. Для каждого агента доступны отдельные отчёты и сопровождение позиции. [Настройка и команды запуска](docs/llm_demo_integration_report.md#параллельный-запуск-deepseek-flash-и-gpt-6-luna) · [Пример GPT](docs/llm_demo_gpt.env.example)

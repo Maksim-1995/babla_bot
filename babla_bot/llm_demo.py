@@ -13,7 +13,7 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
-from . import arena
+from . import arena, arena_budget
 from .config import RISK_ENV, Settings
 from .exchange import ExchangeError
 from .execution import (Executor, SubmissionAborted, TradingHalt, _link, create_private_executor,
@@ -33,14 +33,24 @@ def state_path(experiment):
     return path
 
 
-def configure(env, experiment, test_side=None, protect=False):
+def demo_credentials(env, experiment):
+    if env.get("ARENA_EXPERIMENT_ID", experiment) != experiment:
+        raise ValueError("ARENA_EXPERIMENT_ID не совпадает с --experiment")
     key = (env.get("BYBIT_DEMO_API_KEY") or "").strip()
     secret = (env.get("BYBIT_DEMO_API_SECRET") or "").strip()
     if (not key or not secret or key == secret or env.get("BOT_LIVE_CONFIRM") or key == os.getenv("BYBIT_LIVE_API_KEY")
             or secret == os.getenv("BYBIT_LIVE_API_SECRET") or key == env.get("BYBIT_LIVE_API_KEY")
             or secret == env.get("BYBIT_LIVE_API_SECRET")
-            or (env.get("DEEPSEEK_API_KEY") or "").strip() in (key, secret)):
+            or any((env.get(k) or "").strip() in (key, secret) for k in ("DEEPSEEK_API_KEY", "MOZG_API_KEY"))):
         raise ValueError("Для Demo нужны независимые ключи")
+    return key, secret
+
+
+def configure(env, experiment, test_side=None, protect=False):
+    name = (env.get("LLM_DEMO_AGENT", "deepseek") or "").strip().lower()
+    if name not in {"deepseek", "gpt"}:
+        raise ValueError("LLM_DEMO_AGENT должен быть deepseek или gpt")
+    key, secret = demo_credentials(env, experiment)
     try:
         capital = D(env.get("BOT_INITIAL_CAPITAL_USDT", "10"))
     except (ValueError, ArithmeticError):
@@ -50,20 +60,22 @@ def configure(env, experiment, test_side=None, protect=False):
             raise ValueError("Неизвестный тестовый сигнал")
         if test_side and env.get("ARENA_PROVIDER_MODE", "stub") != "stub":
             raise ValueError("Технический тест требует stub")
-        values = {"ARENA_DEEPSEEK_ACTION": test_side or "HOLD"}
+        values = {f"ARENA_{name.upper()}_ACTION": test_side or "HOLD"}
     else:
         if env.get("ARENA_PROVIDER_MODE") != "real" or env.get("ARENA_EXPERIMENT_ID") != experiment:
             raise ValueError("Требуются real и совпадающий ARENA_EXPERIMENT_ID")
-        values = {k: v for k, v in env.items() if k.startswith(("ARENA_", "DEEPSEEK_"))}
+        values = {k: v for k, v in env.items() if k.startswith(("ARENA_", "DEEPSEEK_", "MOZG_"))}
     cfg = arena.Config({**values, "ARENA_EXPERIMENT_ID": experiment,
-                        "ARENA_INITIAL_BALANCE": str(capital)}, deepseek_only=True)
+                        "ARENA_INITIAL_BALANCE": str(capital)}, only_agent=name)
     if not (test_side or protect) and cfg.mode != "real":
         raise ValueError("Требуется явный платный профиль")
     if cfg.mode == "real":
-        provider = cfg.providers["deepseek"]
-        if (provider.thinking != "disabled" or provider.reasoning_effort
-                or provider.model != "deepseek-flash" or arena.VERSION != "spot-v1"):
-            raise ValueError("Требуется deepseek-flash, spot-v1, thinking disabled")
+        provider = cfg.providers[name]
+        expected = {"deepseek": ("deepseek", "deepseek-flash", None),
+                    "gpt": ("mozg", "openai/gpt-6-luna", "none")}
+        if (arena.VERSION != "spot-v1" or provider.thinking != "disabled"
+                or (provider.name, provider.model, provider.reasoning_effort) != expected[name]):
+            raise ValueError("Demo требует deepseek-flash или openai/gpt-6-luna через MOZG без reasoning")
     cfg.settings = validate_private_settings(replace(
         cfg.settings, mode="demo", api_key=key, api_secret=secret,
         max_position_usdt=min(capital * D("0.95"), Settings.max_position_usdt)))
@@ -71,16 +83,33 @@ def configure(env, experiment, test_side=None, protect=False):
     return cfg
 
 
+def lock_experiment(stack, path):
+    # Older builds hold this same file exclusively.
+    stack.enter_context(ProcessLock(path.parents[1] / "session.lock", shared=True))
+    stack.enter_context(ProcessLock(path.parent / "experiment.lock"))
+
+
+def lock_wallet(stack, client, db):
+    uid = client.demo_uid()
+    wallet = arena.digest(f"bybit-demo:{uid}")
+    locks = arena_budget.journal_path().parent / "demo-locks"
+    stack.enter_context(ProcessLock(locks / f"wallet-{wallet}.lock"))
+    if db.get_meta("demo_wallet", wallet) != wallet:
+        raise ValueError("Другой кошелёк Demo")
+    db.set_meta("demo_wallet", wallet)
+
+
 class DemoAgent(arena.Agent):
     def __init__(self, stack, cfg, *, client=None):
-        if cfg.settings.mode != "demo" or set(cfg.providers) != {"deepseek"}:
+        if (cfg.settings.mode != "demo" or len(cfg.providers) != 1
+                or not cfg.providers.keys() <= {"deepseek", "gpt"}):
             raise ValueError("Только один Demo-агент")
-        self._configure(cfg, "deepseek", True)
+        self._configure(cfg, next(iter(cfg.providers)), True)
         self.source = "demo"
         path = state_path(cfg.experiment)
         self.root = path.parent
         self._profile(cfg)
-        stack.enter_context(ProcessLock(path.parents[1] / "session.lock"))
+        lock_experiment(stack, path)
         existing = path.exists()
         if existing != self.profile_path.exists() or (self.protection_only and not existing):
             raise ValueError("Требуется целая пара профиля и БД Demo")
@@ -126,6 +155,7 @@ class DemoAgent(arena.Agent):
         self.client, self.executor, self.s = create_private_executor(self.s, self.db, client=client)
         if self.client.mode != "demo" or not self.executor.private:
             raise TradingHalt("Требуется Bybit Demo")
+        lock_wallet(stack, self.client, self.db)
         if cfg.block_entries:
             (self.root / "BLOCK_ENTRIES").touch()
 
@@ -243,16 +273,11 @@ async def session(agent, stopped, watchdog, once):
 def _close_settings(env, experiment):
     """Настройки для однократного закрытия Demo-позиции.
 
-    РежиDemo, ключи только из .env.llm-demo, риск берётся из сохранённого профиля
+    Ключи берутся из выбранного файла Demo, риск из сохранённого профиля
     эксперимента (даже если code_revision кода уже изменился после сохранения профиля).
     Не требует платных LLM-вызовов и не реализует Live Trading.
     """
-    key = (env.get("BYBIT_DEMO_API_KEY") or "").strip()
-    secret = (env.get("BYBIT_DEMO_API_SECRET") or "").strip()
-    if (not key or not secret or key == secret
-            or key == os.getenv("BYBIT_LIVE_API_KEY")
-            or secret == os.getenv("BYBIT_LIVE_API_SECRET")):
-        raise ValueError("Для Demo нужны независимые ключи")
+    key, secret = demo_credentials(env, experiment)
     try:
         capital = D(env.get("BOT_INITIAL_CAPITAL_USDT", "10"))
     except (ValueError, ArithmeticError):
@@ -377,11 +402,19 @@ def run(args):
                     or db.get_meta("experiment") != args.experiment):
                 raise ValueError("Нет профиля Demo")
             decisions = [dict(row) for row in db.conn.execute(
-                "SELECT candle,action,reason,link,cost,reservation,response_model FROM decisions ORDER BY candle")]
-            costs = sum((D(row["cost"]) for row in decisions if row["cost"]), D(0))
-            unknown = sum(bool(row["reservation"]) and row["cost"] is None for row in decisions)
+                """SELECT candle,agent,provider,action,reason,link,cost,credits_spent,
+                          reservation,requested_model,response_model FROM decisions ORDER BY candle""")]
+            costs = sum((D(row["cost"]) for row in decisions if row["cost"]), ZERO)
+            if decisions and all(row["provider"] == "mozg" for row in decisions):
+                costs = None
+            credits = sum((D(row["credits_spent"]) for row in decisions if row["credits_spent"]), ZERO)
+            unknown = sum(bool(row["reservation"]) and row["provider"] != "mozg"
+                          and row["cost"] is None for row in decisions)
+            unknown_credits = sum(bool(row["reservation"]) and row["provider"] == "mozg"
+                                  and row["credits_spent"] is None for row in decisions)
             print(json.dumps(dict(summary(db), experiment=args.experiment, decisions=decisions,
                                   known_cost_usdt=costs, unknown_cost_calls=unknown,
+                                  known_credits_spent=credits, unknown_credits_calls=unknown_credits,
                                   block_file=(path.parent / "BLOCK_ENTRIES").exists(),
                                   orders=db.orders(), fills=[dict(r) for r in db.conn.execute("SELECT * FROM fills")],
                                   realized_pnl=db.portfolio().realized_pnl), default=str, indent=2))
@@ -389,7 +422,8 @@ def run(args):
         if args.close_position:
             if not args.confirm_demo:
                 raise ValueError("Закрытие Demo-позиции требует --confirm-demo")
-            env = dotenv_values(".env.llm-demo", interpolate=False)
+            env = dotenv_values(args.env_file, interpolate=False)
+            lock_experiment(stack, path)
             settings = _close_settings(env, args.experiment)
             storage = Storage(path, "demo", settings.initial_capital)
             stack.callback(storage.close)
@@ -400,6 +434,7 @@ def run(args):
                 if arena.digest(profile_path.read_text(encoding="utf-8")) != profile_sha:
                     raise ValueError("Сохранённый профиль Demo повреждён")
             client, executor, _ = create_private_executor(settings, storage)
+            lock_wallet(stack, client, storage)
             close_position(settings, storage, client, executor,
                            confirm_demo=args.confirm_demo)
             return 0
@@ -407,7 +442,7 @@ def run(args):
             raise ValueError("Требуются --confirm-demo и срок 1..3600 секунд")
         if args.resume_entries and not args.protect_only:
             raise ValueError("--resume-entries требует --protect-only")
-        env = dotenv_values(".env.llm-demo", interpolate=False)
+        env = dotenv_values(args.env_file, interpolate=False)
         cfg = configure(env, args.experiment, args.test_side, args.protect_only)
         stopped = threading.Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
