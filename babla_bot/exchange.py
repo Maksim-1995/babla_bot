@@ -83,26 +83,49 @@ class BybitClient:
             return int(response["time"])
         return int(response["result"]["timeSecond"]) * 1000
 
+    @property
+    def symbol(self):
+        if getattr(self, "_demo_symbol", None):
+            if self.mode != "demo":
+                raise PermissionError("Выбор пары доступен только в Demo")
+            return self._demo_symbol
+        if hasattr(self, "_inspection_pair") and self.mode == "paper":
+            return self._inspection_pair
+        return "BTCUSDT"
+
+    def get_instrument_for_demo(self, symbol):
+        from .multi_context import PAIR
+        if self.mode != "paper" or not PAIR.fullmatch(symbol):
+            raise ValueError("Только публичная проверка spot")
+        self._inspection_pair = symbol
+        return self.get_instrument()
+
     def get_instrument(self):
-        rows = self._call("get_instruments_info", category="spot", symbol="BTCUSDT")["result"]["list"]
+        rows = self._call("get_instruments_info", category="spot", symbol=self.symbol)["result"]["list"]
         if not isinstance(rows, list) or len(rows) != 1:
-            raise ExchangeError("Bybit не вернул однозначные ограничения BTCUSDT")
+            raise ExchangeError(f"Bybit не вернул однозначные ограничения {self.symbol}")
         row = rows[0]
-        if row.get("symbol") != "BTCUSDT" or row.get("status") != "Trading":
-            raise ExchangeError("BTCUSDT недоступен для спотовой торговли")
+        if row.get("symbol") != self.symbol or row.get("status") != "Trading":
+            raise ExchangeError(f"{self.symbol} недоступен для спотовой торговли")
+        if (getattr(self, "_demo_symbol", None) or hasattr(self, "_inspection_pair")) and (
+                row.get("baseCoin") != self.symbol[:-4] or row.get("quoteCoin") != "USDT"):
+            raise ExchangeError("Несовпадение базовой или котируемой валюты")
         lot = row["lotSizeFilter"]
+        multi = getattr(self, "_demo_symbol", None) or hasattr(self, "_inspection_pair")
         instrument = Instrument(
             min_notional=D(lot["minOrderAmt"]),
             qty_step=D(lot["basePrecision"]),
             price_step=D(row["priceFilter"]["tickSize"]),
             # minOrderQty is deprecated by Bybit; minOrderAmt is authoritative.
-            min_qty=ZERO,
+            min_qty=D(lot.get("minOrderQty") or 0) if multi else ZERO,
             max_qty=D(lot["maxMarketOrderQty"]),
             quote_step=D(lot["quotePrecision"]),
         )
         if min(instrument.min_notional, instrument.qty_step,
                instrument.price_step, instrument.max_qty) <= ZERO:
             raise ExchangeError("Некорректные ограничения инструмента")
+        if multi and not ZERO <= instrument.min_qty <= instrument.max_qty:
+            raise ExchangeError("Некорректный диапазон количества")
         self._quote_step = D(lot["quotePrecision"])
         if self._quote_step <= ZERO:
             raise ExchangeError("Некорректная точность USDT")
@@ -110,9 +133,10 @@ class BybitClient:
         return instrument
 
     def get_quote(self):
-        response = self._call("get_orderbook", category="spot", symbol="BTCUSDT", limit=1)
+        response = self._call("get_orderbook", category="spot", symbol=self.symbol, limit=1)
         result = response["result"]
-        if not isinstance(result, dict) or result.get("s") not in (None, "BTCUSDT"):
+        valid_symbols = (self.symbol,) if getattr(self, "_demo_symbol", None) else (None, self.symbol)
+        if not isinstance(result, dict) or result.get("s") not in valid_symbols:
             raise ExchangeError("Bybit вернул стакан другой пары; требуется сверка")
         if not result.get("b") or not result.get("a"):
             raise ExchangeError("Bybit вернул пустой стакан; требуется сверка")
@@ -126,7 +150,7 @@ class BybitClient:
     def get_candles(self, limit=200, start=None, end=None):
         if not 1 <= limit <= 1000:
             raise ValueError("Лимит свечей должен быть от 1 до 1000")
-        params = dict(category="spot", symbol="BTCUSDT", interval="60", limit=limit)
+        params = dict(category="spot", symbol=self.symbol, interval=str(getattr(self, "minutes", 60)), limit=limit)
         if start is not None:
             params["start"] = int(start)
         if end is not None:
@@ -134,6 +158,8 @@ class BybitClient:
         result = self._call("get_kline", **params)["result"]
         if not isinstance(result, dict) or not isinstance(result.get("list"), list):
             raise ExchangeError("Bybit не вернул список свечей; требуется сверка")
+        if getattr(self, "_demo_symbol", None) and result.get("symbol") != self.symbol:
+            raise ExchangeError("Чужая пара в истории свечей")
         rows = result["list"]
         try:
             candles = [Candle(int(r[0]), *(D(v) for v in r[1:6])) for r in rows]
@@ -141,11 +167,17 @@ class BybitClient:
             raise ExchangeError("Некорректная свеча в ответе Bybit") from None
         return sorted(candles, key=lambda candle: candle.timestamp)
 
+    @property
+    def wallet_coins(self):
+        if hasattr(self, "demo_coins") and self.mode == "demo":
+            return self.demo_coins
+        return ("BTC", "USDT")
+
     def balances(self):
         self.wallet_usdt = None
         response = self._call("get_wallet_balance", private=True,
-                              accountType="UNIFIED", coin="BTC,USDT")
-        balances = {"BTC": ZERO, "USDT": ZERO}
+                              accountType="UNIFIED", coin=",".join(self.wallet_coins))
+        balances = dict.fromkeys(self.wallet_coins, ZERO)
         result = response.get("result")
         accounts = result.get("list") if isinstance(result, dict) else None
         if (not isinstance(accounts, list) or len(accounts) != 1 or not isinstance(accounts[0], dict)
@@ -155,7 +187,7 @@ class BybitClient:
         seen = set()
         for coin in accounts[0]["coin"]:
             name = coin.get("coin") if isinstance(coin, dict) else None
-            if name not in ("BTC", "USDT") or name in seen:
+            if name not in balances or name in seen:
                 raise ExchangeError("Неоднозначная валюта кошелька; требуется сверка")
             seen.add(name)
             try:
@@ -174,11 +206,15 @@ class BybitClient:
                 self.wallet_usdt = wallet
         if not seen:
             raise ExchangeError("Нет данных кошелька; требуется сверка")
+        if getattr(self, "_demo_symbol", None) and seen != set(self.wallet_coins):
+            raise ExchangeError("Отсутствуют строки валют профиля Demo")
         return balances
 
     def fee_rate(self):
         rows = self._call("get_fee_rates", private=True,
-                          category="spot", symbol="BTCUSDT")["result"]["list"]
+                          category="spot", symbol=self.symbol)["result"]["list"]
+        if getattr(self, "_demo_symbol", None) and (len(rows) != 1 or rows[0].get("symbol") != self.symbol):
+            raise ExchangeError("Не подтверждена комиссия Demo")
         rate = D(rows[0]["takerFeeRate"])
         if not ZERO <= rate < Decimal("0.1"):
             raise ExchangeError("Некорректная ставка комиссии")
@@ -207,17 +243,17 @@ class BybitClient:
 
     def open_orders(self):
         return list(self._pages("get_open_orders", category="spot",
-                                symbol="BTCUSDT", openOnly=0, limit=50))
+                                symbol=self.symbol, openOnly=0, limit=50))
 
     @staticmethod
-    def _checked_order(row, order_link_id):
+    def _checked_order(row, order_link_id, symbol="BTCUSDT"):
         if not isinstance(row, dict):
             raise ExchangeError("Некорректная запись заявки Bybit")
         required = ("orderLinkId", "orderId", "symbol", "side", "orderStatus",
                     "qty", "cumExecQty", "cumExecValue", "marketUnit")
         if any(name not in row or row[name] in (None, "") for name in required):
             raise ExchangeError("Неполные данные заявки Bybit; требуется сверка")
-        if row["orderLinkId"] != order_link_id or row["symbol"] != "BTCUSDT":
+        if row["orderLinkId"] != order_link_id or row["symbol"] != symbol:
             raise ExchangeError("Идентичность заявки Bybit не совпадает; требуется сверка")
         if not isinstance(row["orderId"], str) or not row["orderId"].strip() or row["orderId"].strip() != row["orderId"]:
             raise ExchangeError("Некорректный orderId заявки Bybit")
@@ -251,12 +287,12 @@ class BybitClient:
     def find_order(self, order_link_id):
         if not isinstance(order_link_id, str) or not order_link_id:
             raise ExchangeError("Некорректный orderLinkId")
-        params = dict(category="spot", symbol="BTCUSDT", orderLinkId=order_link_id)
+        params = dict(category="spot", symbol=self.symbol, orderLinkId=order_link_id)
         matches = []
         for method in ("get_open_orders", "get_order_history"):
             rows = list(self._pages(method, **params))
             for row in rows:
-                matches.append(self._checked_order(row, order_link_id))
+                matches.append(self._checked_order(row, order_link_id, self.symbol))
         if not matches:
             return None
         first = matches[0]
@@ -276,7 +312,7 @@ class BybitClient:
     def fills(self, order_link_id):
         if not isinstance(order_link_id, str) or not order_link_id:
             raise ExchangeError("Некорректный orderLinkId")
-        rows = self._pages("get_executions", category="spot", symbol="BTCUSDT",
+        rows = self._pages("get_executions", category="spot", symbol=self.symbol,
                            orderLinkId=order_link_id, limit=100)
         fills = []
         for row in rows:
@@ -294,14 +330,14 @@ class BybitClient:
             if not fee.is_finite() or fee < ZERO:
                 raise ExchangeError("Отрицательная или нечисловая комиссия требует ручной сверки")
             currency = row.get("feeCurrency", "")
-            if fee > ZERO and currency not in {"BTC", "USDT"}:
+            if fee > ZERO and currency not in {self.symbol[:-4], "USDT"}:
                 raise ExchangeError("Неизвестная валюта комиссии; требуется ручная сверка")
-            if fee == ZERO and currency not in ("", "BTC", "USDT"):
+            if fee == ZERO and currency not in ("", self.symbol[:-4], "USDT"):
                 raise ExchangeError("Неизвестная валюта комиссии; требуется ручная сверка")
             if row.get("extraFees") not in (None, "", "{}", "[]"):
                 raise ExchangeError("Дополнительные комиссии требуют ручной сверки")
-            if row.get("symbol") != "BTCUSDT":
-                raise ExchangeError("Пара исполнения не совпадает с BTCUSDT")
+            if row.get("symbol") != self.symbol:
+                raise ExchangeError(f"Пара исполнения не совпадает с {self.symbol}")
             for name in ("execId", "orderId"):
                 identity = row.get(name)
                 if not isinstance(identity, str) or not identity.strip() or identity != identity.strip():
@@ -331,7 +367,7 @@ class BybitClient:
                 raise ExchangeError("Некорректная стоимость исполнения execValue") from None
             if exec_value <= ZERO or abs(exec_value - qty * price) > EXEC_VALUE_TOLERANCE:
                 raise ExchangeError("execValue не совпадает с qty*price; требуется сверка")
-            if fee >= (qty if currency == "BTC" else exec_value):
+            if fee >= (qty if currency == self.symbol[:-4] else exec_value):
                 raise ExchangeError("Комиссия не может поглощать всё исполнение")
             fills.append(Fill(str(row["execId"]), order_link_id, row["side"],
                               qty, price, fee, currency or "USDT", timestamp,
@@ -359,7 +395,7 @@ class BybitClient:
             raise ValueError("Стоимость заявки меньше минимума Bybit")
         return self._call(
             "place_order", private=True, write=True, before_post=before_post,
-            category="spot", symbol="BTCUSDT",
+            category="spot", symbol=self.symbol,
             side=side, orderType="Market", qty=format(qty, "f"), isLeverage=0,
             marketUnit="quoteCoin" if side == "Buy" else "baseCoin",
             orderLinkId=order_link_id, slippageToleranceType="Percent",

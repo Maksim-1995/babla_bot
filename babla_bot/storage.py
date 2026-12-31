@@ -27,7 +27,7 @@ class ProcessLock:
             fcntl.flock(self.file.fileno(), self.operation | fcntl.LOCK_NB)
         except BlockingIOError:
             self.file.close()
-            raise RuntimeError("Другой экземпляр бота уже использует это состояние") from None
+            raise LockBusy(self.path.name) from None
         return self
 
     def __exit__(self, *args):
@@ -36,7 +36,28 @@ class ProcessLock:
             self.file.close()
 
 
+class LockBusy(RuntimeError):
+    """Safe, path-free description of an occupied process interlock."""
+
+    def __init__(self, filename):
+        self.scope = {
+            "session.lock": "общая блокировка старой версии",
+            "experiment.lock": "профиль эксперимента",
+        }.get(filename, "Demo UID" if filename.startswith("wallet-") else "состояние процесса")
+        super().__init__("Другой экземпляр бота уже использует это состояние")
+
+
 class Storage:
+    symbol = "BTCUSDT"
+
+    def _checked_fill(self, fill):
+        return self._validate_fill(fill, self.symbol[:-4])
+
+    def _reserve(self, link, side, qty, timestamp):
+        return self.conn.execute(
+            "INSERT OR IGNORE INTO orders(link,side,qty,timestamp,status) VALUES (?,?,?,?,?)",
+            (link, side, str(qty), timestamp, "Prepared"))
+
     @classmethod
     def open_report(cls, path):
         """Read a historical ledger without running schema upgrades or recovery."""
@@ -140,9 +161,7 @@ class Storage:
                 or not amount.is_finite() or amount <= ZERO or not isinstance(timestamp, int)):
             raise ValueError("Некорректная заявка")
         with self.conn:
-            cursor = self.conn.execute(
-                "INSERT OR IGNORE INTO orders(link,side,qty,timestamp,status) VALUES (?,?,?,?,?)",
-                (link, side, str(amount), timestamp, "Prepared"))
+            cursor = self._reserve(link, side, amount, timestamp)
         return cursor.rowcount == 1
 
     def update_order(self, link, status, exchange_id=""):
@@ -213,7 +232,7 @@ class Storage:
             "SELECT payload FROM observations ORDER BY id")]
 
     @staticmethod
-    def _checked_fill(fill: Fill):
+    def _validate_fill(fill: Fill, base):
         if (not isinstance(fill.exec_id, str) or not fill.exec_id or len(fill.exec_id) > 256
                 or fill.exec_id.strip() != fill.exec_id):
             raise ValueError("Некорректный exec_id исполнения")
@@ -226,7 +245,7 @@ class Storage:
             raise ValueError("Некорректные числа исполнения")
         if fill.qty <= ZERO or fill.price <= ZERO or fill.fee < ZERO:
             raise ValueError("Недопустимая цена, количество или отрицательная комиссия")
-        if fill.fee_coin not in ("BTC", "USDT"):
+        if fill.fee_coin not in (base, "USDT"):
             raise ValueError("Неизвестная валюта комиссии")
         if type(fill.timestamp) is not int or not 0 <= fill.timestamp < 253402300800000:
             raise ValueError("Некорректное время исполнения")
@@ -238,7 +257,7 @@ class Storage:
                     or abs(fill.exec_value - value) > EXEC_VALUE_TOLERANCE):
                 raise ValueError("execValue не совпадает с qty*price; требуется сверка")
             value = fill.exec_value
-        if fill.fee >= (fill.qty if fill.fee_coin == "BTC" else value):
+        if fill.fee >= (fill.qty if fill.fee_coin == base else value):
             raise ValueError("Комиссия не может поглощать всё исполнение")
         return value
 
@@ -254,7 +273,7 @@ class Storage:
         value = self._checked_fill(fill)
         order = self.conn.execute(
             "SELECT side,qty,exchange_id FROM orders WHERE link=?", (fill.order_link_id,)).fetchone()
-        if (order is None or order["side"] != fill.side or fill.symbol not in (None, "BTCUSDT")
+        if (order is None or order["side"] != fill.side or fill.symbol not in (None, self.symbol)
                 or (fill.order_id is not None and fill.order_id != order["exchange_id"])):
             raise ValueError("Исполнение не принадлежит заявке бота")
         duplicate = self.conn.execute("SELECT * FROM fills WHERE exec_id=?", (fill.exec_id,)).fetchone()
@@ -282,7 +301,7 @@ class Storage:
             state.day = day
             state.day_start_equity = state.equity(fill.price)
             state.trades_today = 0
-        btc_fee = fill.fee if fill.fee_coin == "BTC" else ZERO
+        btc_fee = fill.fee if fill.fee_coin == self.symbol[:-4] else ZERO
         usdt_fee = fill.fee if fill.fee_coin == "USDT" else ZERO
         if fill.side == "Buy":
             received = fill.qty - btc_fee

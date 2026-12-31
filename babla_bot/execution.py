@@ -51,12 +51,20 @@ def create_private_executor(settings, storage, *, client=None, instrument=None):
     if client is None:
         client = BybitClient(settings.mode, settings.api_key, settings.api_secret,
                              live_confirmed=settings.live_confirmed, _factory=_PRIVATE_FACTORY)
+    executor_type = Executor
+    if hasattr(storage, "symbols"):
+        from .multi_ledger import MultiExecutor
+        if settings.mode != "demo":
+            raise ValueError("Только Demo")
+        executor_type = MultiExecutor
+        client._demo_symbol = storage.symbol
+        client.demo_coins = tuple(s[:-4] for s in storage.symbols) + ("USDT",)
     if instrument is None:
         instrument = client.get_instrument()
     actual_fee = client.fee_rate() if settings.mode == "live" else settings.fee_rate
     fee_rate = max(settings.fee_rate, actual_fee)
     effective = replace(settings, fee_rate=fee_rate)
-    executor = Executor(client, storage, settings.max_slippage_bps,
+    executor = executor_type(client, storage, settings.max_slippage_bps,
                         fee_rate=fee_rate, instrument=instrument, settings=settings, _factory=_PRIVATE_FACTORY)
     return client, executor, effective
 
@@ -126,7 +134,7 @@ class Executor:
 
     def _checked_remote(self, local, remote):
         try:
-            BybitClient._checked_order(remote, local["link"])
+            BybitClient._checked_order(remote, local["link"], self.storage.symbol)
         except ExchangeError as exc:
             raise TradingHalt(str(exc)) from None
         if remote["side"] != local["side"] or D(remote["qty"]) != D(local["qty"]):
@@ -143,7 +151,7 @@ class Executor:
         unique = {}
         for fill in fills:
             if (not isinstance(fill, Fill) or fill.order_link_id != link or fill.order_id != order_id
-                    or fill.side != local["side"] or fill.symbol != "BTCUSDT" or fill.exec_value is None):
+                    or fill.side != local["side"] or fill.symbol != self.storage.symbol or fill.exec_value is None):
                 raise TradingHalt("Исполнение не принадлежит заявке или неполно")
             try:
                 self.storage._checked_fill(fill)
@@ -281,9 +289,14 @@ class Executor:
                     raise
                 time.sleep(self.settle_delay)
 
+    def select_order(self, local):
+        if local.get("symbol", "BTCUSDT") != self.storage.symbol:
+            raise TradingHalt("Заявка относится к другому инструменту")
+
     def recover(self):
         for local in self.storage.pending_orders():
             link = local["link"]
+            self.select_order(local)
             remote = self.client.find_order(link)
             if remote is None:
                 self.storage.update_order(link, "Unknown")
@@ -311,6 +324,7 @@ class Executor:
                 continue
             link = local["link"]
             try:
+                self.select_order(local)
                 fills = self._remote_fills(local, local["exchange_id"])
                 if self.storage.fill_ids(link) != fills.keys():
                     raise TradingHalt("Получено исполнение после отмены; требуется сверка")
@@ -319,19 +333,55 @@ class Executor:
                 self.storage.update_order(link, "AwaitingFills")
                 raise TradingHalt(str(exc)) from None
 
-    def reconcile(self):
-        """Check wallet coverage and return BTC backed by both ledger and wallet."""
+    def _check_orders(self):
         known = {order["link"]: order for order in self.storage.orders()}
         for remote in self.client.open_orders():
             if not isinstance(remote, dict) or remote.get("orderLinkId") not in known:
                 raise TradingHalt("На BTCUSDT есть посторонняя активная заявка; требуется отдельный субаккаунт")
             local = known[remote["orderLinkId"]]
+            if local.get("symbol", "BTCUSDT") != self.storage.symbol:
+                raise TradingHalt("Активная заявка относится к другой паре")
             if local["status"] in TERMINAL_STATUSES:
                 self.storage.update_order(local["link"], "AwaitingFills")
                 raise TradingHalt("Биржа показывает активную заявку, локально уже завершённую; требуется сверка")
             self._checked_remote(local, remote)
         if self.storage.pending_orders():
             raise TradingHalt("Есть активная заявка; ожидается окончательное исполнение")
+
+    def _btc_demo_projection(self, state, baseline, checked, expected):
+        # Demo BTCUSDT reported the net fill only in whole basePrecision units.
+        # Match that exact projection without rounding the owner's funds or fills.
+        if (self.settings.mode == "demo" and self.instrument.qty_step == D("0.000001")
+                and checked["BTC"] < expected["BTC"]):
+            step = self.instrument.qty_step
+            whole_btc = floor_step(state.btc, step)
+            projected = baseline["BTC"] + whole_btc
+            if (whole_btc > ZERO and floor_step(baseline["BTC"], step) == baseline["BTC"]
+                    and checked["BTC"] == projected):
+                expected["BTC"] = projected
+        # Demo reported eight wallet decimals after a single USDT-fee SELL.
+        # Require the exact raw wallet projection, never a reserve-induced gap.
+        unit = D("0.00000001")
+        if (self.settings.mode == "demo" and checked["USDT"] < expected["USDT"]
+                and self.instrument.qty_step == D("0.000001")
+                and self.instrument.quote_step == D("0.0000001")
+                and baseline["USDT"] == floor_step(baseline["USDT"], unit)
+                and checked["USDT"] == floor_step(expected["USDT"], unit)
+                and getattr(self.client, "wallet_usdt", None) == checked["USDT"]
+                and self.storage.rounding_remainder(self.instrument.qty_step, self.fee_rate)):
+            last = self.storage.conn.execute(
+                "SELECT order_link_id, fee, fee_coin FROM fills ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+            fee = D(last["fee"])
+            gross = state.cash + fee
+            if (last["fee_coin"] == "USDT" and fee > ZERO
+                    and len(self.storage.fill_ids(last["order_link_id"])) == 1
+                    and gross == floor_step(gross, unit)):
+                expected["USDT"] = floor_step(expected["USDT"], unit)
+
+    def reconcile(self):
+        """Check wallet coverage and return BTC backed by both ledger and wallet."""
+        self._check_orders()
         balances = self.client.balances()
         state = self.storage.portfolio()
         if not isinstance(balances, dict) or min(state.cash, state.btc, state.cost_basis) < ZERO:
@@ -364,35 +414,7 @@ class Executor:
             except Exception:
                 raise TradingHalt("Повреждена привязка средств кошелька; требуется сверка") from None
         expected = {"BTC": baseline["BTC"] + state.btc, "USDT": baseline["USDT"] + state.cash}
-        # Demo BTCUSDT reported the net fill only in whole basePrecision units.
-        # Match that exact projection without rounding the owner's funds or fills.
-        if (self.settings.mode == "demo" and self.instrument.qty_step == D("0.000001")
-                and checked["BTC"] < expected["BTC"]):
-            step = self.instrument.qty_step
-            whole_btc = floor_step(state.btc, step)
-            projected = baseline["BTC"] + whole_btc
-            if (whole_btc > ZERO and floor_step(baseline["BTC"], step) == baseline["BTC"]
-                    and checked["BTC"] == projected):
-                expected["BTC"] = projected
-        # Demo reported eight wallet decimals after a single USDT-fee SELL.
-        # Require the exact raw wallet projection, never a reserve-induced gap.
-        unit = D("0.00000001")
-        if (self.settings.mode == "demo" and checked["USDT"] < expected["USDT"]
-                and self.instrument.qty_step == D("0.000001")
-                and self.instrument.quote_step == D("0.0000001")
-                and baseline["USDT"] == floor_step(baseline["USDT"], unit)
-                and checked["USDT"] == floor_step(expected["USDT"], unit)
-                and getattr(self.client, "wallet_usdt", None) == checked["USDT"]
-                and self.storage.rounding_remainder(self.instrument.qty_step, self.fee_rate)):
-            last = self.storage.conn.execute(
-                "SELECT order_link_id, fee, fee_coin FROM fills ORDER BY rowid DESC LIMIT 1"
-            ).fetchone()
-            fee = D(last["fee"])
-            gross = state.cash + fee
-            if (last["fee_coin"] == "USDT" and fee > ZERO
-                    and len(self.storage.fill_ids(last["order_link_id"])) == 1
-                    and gross == floor_step(gross, unit)):
-                expected["USDT"] = floor_step(expected["USDT"], unit)
+        self._btc_demo_projection(state, baseline, checked, expected)
         if any(checked[coin] < expected[coin] for coin in expected):
             raise TradingHalt("Кошелёк не покрывает выделенные средства бота; требуется сверка")
         self.covered_cash = min(state.cash, checked["USDT"] - baseline["USDT"])

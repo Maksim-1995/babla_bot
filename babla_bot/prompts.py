@@ -4,6 +4,11 @@ import hashlib
 
 DIRECTORY = Path(__file__).with_name("prompts")
 REGISTERED = {
+    "spot-v2-multi": {
+        "file": "spot-v2-multi.txt",
+        "sha256": "38b5a511d9de93ad9422702b5ce58dfbbaf9592e31c728f694d40035321c8e12",
+        "approved": True,
+    },
     "spot-v1": {
         "file": "spot-v1.txt",
         "sha256": "f640a54d9fd7578c145216cc63f791342d712d0f5cc8c7cea21f46ebf3312b2f",

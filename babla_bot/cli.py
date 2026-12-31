@@ -32,6 +32,20 @@ def parser():
     demo.add_argument("--resume-entries", action="store_true")
     demo.add_argument("--once", action="store_true")
     demo.add_argument("--seconds", type=int, default=3600)
+    multi = sub.add_parser("multi-demo", help="Пакетный спотовый Bybit Demo")
+    multi.add_argument("--experiment", required=True)
+    multi.add_argument("--env-file", default=".env.multi")
+    multi.add_argument("--confirm-demo", action="store_true")
+    multi.add_argument("--seconds", type=int, default=3600)
+    multi.add_argument("--once", action="store_true")
+    multi.add_argument("--resume-entries", action="store_true")
+    multi.set_defaults(test_side=None, close_position=False)
+    group = multi.add_mutually_exclusive_group()
+    group.add_argument("--protect-only", action="store_true")
+    group.add_argument("--report", action="store_true")
+    group.add_argument("--compare", metavar="DEMO_ID")
+    group.add_argument("--inspect-market", action="store_true")
+    group.add_argument("--inspect-demo", action="store_true")
     for mode in ("paper", "demo", "live"):
         command = sub.add_parser(mode, help=f"Запуск режима {mode}")
         command.add_argument("--budget", type=D, help="Начальный капитал 0..10 USDT (верхняя граница включительно)")
@@ -95,7 +109,7 @@ def main(argv=None):
     args = parser().parse_args(argv)
     command = args.command or "paper"
     try:
-        if command == "llm-demo":
+        if command in ("llm-demo", "multi-demo"):
             from .llm_demo import run
             return run(args)
         if command == "arena":
@@ -151,6 +165,24 @@ def main(argv=None):
         # Only our validation/halt errors are intended for display. Raw SDK/network
         # exceptions can contain signed request parameters and must stay private.
         from .execution import TradingHalt
+        from .storage import LockBusy
+
+        if isinstance(exc, LockBusy):
+            agent = "неизвестен"
+            provider = model = "неизвестен"
+            if command in {"llm-demo", "multi-demo"}:
+                from dotenv import dotenv_values
+                values = dotenv_values(args.env_file, interpolate=False)
+                agent = values.get("LLM_DEMO_AGENT") or "deepseek"
+                if agent == "deepseek":
+                    provider, model = "deepseek", "deepseek-flash"
+                elif agent == "gpt":
+                    provider, model = "mozg", "openai/gpt-6-luna"
+                else:
+                    agent = "неизвестен"
+            print(f"Остановлено: агент={agent}; провайдер={provider}; модель={model}; "
+                  f"этап=блокировка; класс=LockBusy; код=LOCK_BUSY; причина={exc.scope}", file=sys.stderr)
+            return 2
 
         if isinstance(exc, (ValueError, TradingHalt, FileNotFoundError)):
             print(f"Остановлено: {exc}", file=sys.stderr)

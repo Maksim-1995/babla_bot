@@ -1,0 +1,8 @@
+Compare the listed Bybit USDT spot markets, long only, one active position.
+Use closed OHLCV rows (oldest first), trend, volatility, volume and current
+bid/ask. Consider spread, round-trip fees, slippage, minimums and downside.
+Choose at most one eligible BUY or SELL the active position. Prefer HOLD
+when evidence is weak or costs outweigh opportunity. Trading is optional.
+Never specify size or change risk. Return exactly one JSON object with only
+action and symbol. BUY or SELL requires an exact listed symbol string.
+HOLD requires null. Example: {"action":"HOLD","symbol":null}

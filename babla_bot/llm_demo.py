@@ -96,10 +96,20 @@ def lock_wallet(stack, client, db):
     stack.enter_context(ProcessLock(locks / f"wallet-{wallet}.lock"))
     if db.get_meta("demo_wallet", wallet) != wallet:
         raise ValueError("Другой кошелёк Demo")
+    if db.get_meta("expected_wallet", wallet) != wallet:
+        raise ValueError("UID не совпадает с разрешённым Demo-кошельком")
     db.set_meta("demo_wallet", wallet)
 
 
 class DemoAgent(arena.Agent):
+    def open_storage(self, path, cfg, saved):
+        if "multi" in saved:
+            raise ValueError("Используйте multi-demo")
+        return Storage(path, "demo", self.s.initial_capital)
+
+    def verify_market(self, side, quote, stop):
+        pass
+
     def __init__(self, stack, cfg, *, client=None):
         if (cfg.settings.mode != "demo" or len(cfg.providers) != 1
                 or not cfg.providers.keys() <= {"deepseek", "gpt"}):
@@ -135,7 +145,7 @@ class DemoAgent(arena.Agent):
                 risk = saved_config["risk"]
                 self.s = replace(self.s, **{
                     key: type(getattr(self.s, key))(risk[key]) for key in arena.RISK_ENV})
-        self.db = Storage(path, "demo", self.s.initial_capital)
+        self.db = self.open_storage(path, cfg, json.loads(saved))
         stack.callback(self.db.close)
         self.sql = self.db.conn
         if existing:
@@ -150,6 +160,8 @@ class DemoAgent(arena.Agent):
             self.ledger_window = saved_config["candles"]
         if self.db.get_meta("experiment", cfg.experiment) != cfg.experiment:
             raise ValueError("Другой эксперимент Demo")
+        if hasattr(cfg, "wallet_id"):
+            self.db.set_meta("expected_wallet", cfg.wallet_id)
         self.db.set_meta("experiment", cfg.experiment)
         self._decisions()
         self.client, self.executor, self.s = create_private_executor(self.s, self.db, client=client)
@@ -200,6 +212,7 @@ class DemoAgent(arena.Agent):
                     or fresh.bid <= 0 or fresh.ask < fresh.bid or fresh.timestamp < q.timestamp
                     or ms < now or abs(ms - fresh.timestamp) > 15000):
                 raise SubmissionAborted("reconciliation required")
+            self.verify_market(side, fresh, stop)
             if side == "Buy":
                 if self.buy_size(p, fresh.ask, fresh.spread_bps) < qty:
                     raise SubmissionAborted("risk changed")
@@ -216,7 +229,8 @@ class DemoAgent(arena.Agent):
                     raise SubmissionAborted("order changed")
                 row = pending[0]
                 if (row["link"] != link or row["status"] != "Prepared"
-                        or row["side"] != side or D(row["qty"]) != qty):
+                        or row["side"] != side or D(row["qty"]) != qty
+                        or row.get("symbol", "BTCUSDT") != self.db.symbol):
                     raise SubmissionAborted("order changed")
                 current = ms + int((time.monotonic() - start) * 1000)
                 if not stop:
@@ -225,7 +239,7 @@ class DemoAgent(arena.Agent):
                     except RiskRejected as exc:
                         raise SubmissionAborted(str(exc)) from None
                 current = ms + int((time.monotonic() - start) * 1000)
-                if (self.stopped.is_set() or current // HOUR_MS != now // HOUR_MS
+                if (self.stopped.is_set() or current // self.interval_ms != now // self.interval_ms
                         or current - now > 15000 or abs(current - fresh.timestamp) > 15000
                         or abs(time.time() * 1000 - current) > 5000
                         or (not stop and time.monotonic() > self.deadline)):
@@ -256,7 +270,10 @@ async def session(agent, stopped, watchdog, once):
             agent.reconcile()
             if stopped.is_set():
                 break
-            await arena.cycle(agent.client, [agent], agent.cfg, stopped, watchdog)
+            if hasattr(agent, "batch_cycle"):
+                await agent.batch_cycle(stopped, watchdog)
+            else:
+                await arena.cycle(agent.client, [agent], agent.cfg, stopped, watchdog)
         except (TradingHalt, ExchangeError, MarketDataError) as exc:
             agent.db.halt(str(exc))
             print("Пауза Demo, входы заблокированы:", exc, file=sys.stderr)
@@ -290,6 +307,8 @@ def _close_settings(env, experiment):
     saved = json.loads(profile_path.read_text(encoding="utf-8"))
     if saved.get("experiment") != experiment or saved.get("source") != "demo":
         raise ValueError("Чужой профиль Demo")
+    if "multi" in saved:
+        raise ValueError("Для мультивалютного Demo используйте multi-demo --protect-only")
     risk = saved.get("risk") or {}
     defaults = Settings()
     kwargs = {"mode": "demo", "initial_capital": capital, "api_key": key, "api_secret": secret}
@@ -383,6 +402,9 @@ def close_position(settings, storage, client, executor, *, confirm_demo):
 
 
 def summary(db):
+    if hasattr(db, "symbols"):
+        return dict(assets=db.assets(), cash_usdt=db.portfolio().cash, pending=db.pending_orders(),
+                    exit_pending=db.get_meta("exit_pending"), halt=db.get_meta("halt_reason"))
     p = db.portfolio()
     return dict(btc=p.btc, cash_usdt=p.cash, cost_basis_usdt=p.cost_basis, pending=db.pending_orders(),
                 dust=db.get_meta("dust_warning"), block_entries=db.get_meta("block_entries"),
@@ -392,6 +414,14 @@ def summary(db):
 
 def run(args):
     path = state_path(args.experiment)
+    multi = getattr(args, "command", None) == "multi-demo"
+    if multi:
+        from . import multi_demo
+        if args.report or args.compare:
+            return multi_demo.report(args)
+        if args.inspect_market or args.inspect_demo:
+            return multi_demo.inspect_market(dotenv_values(args.env_file, interpolate=False),
+                                             args.experiment if args.inspect_demo else None)
     with ExitStack() as stack:
         if args.report:
             if not path.is_file():
@@ -438,17 +468,23 @@ def run(args):
             close_position(settings, storage, client, executor,
                            confirm_demo=args.confirm_demo)
             return 0
-        if not args.confirm_demo or not 1 <= args.seconds <= 3600:
-            raise ValueError("Требуются --confirm-demo и срок 1..3600 секунд")
+        maximum = 86400 if multi else 3600
+        if not args.confirm_demo or not 1 <= args.seconds <= maximum:
+            raise ValueError(f"Требуются --confirm-demo и срок 1..{maximum} секунд")
         if args.resume_entries and not args.protect_only:
             raise ValueError("--resume-entries требует --protect-only")
         env = dotenv_values(args.env_file, interpolate=False)
-        cfg = configure(env, args.experiment, args.test_side, args.protect_only)
+        if not multi and any(key.startswith("MULTI_") for key in env):
+            raise ValueError("Файл MULTI_* используется только в multi-demo")
+        if multi:
+            cfg = multi_demo.configure(env, args.experiment, args.protect_only)
+        else:
+            cfg = configure(env, args.experiment, args.test_side, args.protect_only)
         stopped = threading.Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous = signal.signal(sig, lambda *_: stopped.set())
             stack.callback(signal.signal, sig, previous)
-        agent = DemoAgent(stack, cfg)
+        agent = (multi_demo.MultiAgent if multi else DemoAgent)(stack, cfg)
         watchdog = ProtectionWatchdog(cfg.settings.watchdog_seconds)
         watchdog.start()
         stack.callback(watchdog.stop)

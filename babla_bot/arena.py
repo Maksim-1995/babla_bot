@@ -477,6 +477,12 @@ class Agent:
         self.deadline = 0
         self.source = "public" if public else "recording"
 
+    version = VERSION
+    interval_ms = HOUR_MS
+
+    def parse_response(self, content):
+        return validate(content)
+
     def _profile(self, cfg):
         self.profile_path = self.root / "profile.json"
         self.profile_error = None
@@ -507,6 +513,10 @@ class Agent:
                 and provider.timeout == self.initial_timeout and provider.tokens == self.acfg.tokens
                 and hashlib.sha256(provider.key.encode()).hexdigest() == self.cfg.key_ids[self.name])
 
+    def schema_matches(self, expected):
+        return (VERSION == expected["version"] and CONTEXT_SCHEMA_VERSION == expected["schema"]
+                and arena_ai.schema_digest() == expected["schema_sha256"])
+
     def compatible(self):
         if self.profile_error:
             return False
@@ -524,8 +534,7 @@ class Agent:
                         or self.cfg.monthly > D(profile["monthly"])))
                     or self.cfg.count != expected["candles"] or self.cfg.max_input != expected["max_input"]
                     or self.cfg.timeout > self.initial_timeout or self.acfg != self.cfg.real.get(self.name)
-                    or VERSION != expected["version"] or CONTEXT_SCHEMA_VERSION != expected["schema"]
-                    or arena_ai.schema_digest() != expected["schema_sha256"]
+                    or not self.schema_matches(expected)
                     or code_revision() != expected["revision"] or self.profile_path.read_text() != self.proposed
                     or self.db.get_meta("profile_sha256") != self.profile_id):
                 self.profile_error = "profile changed"
@@ -547,10 +556,13 @@ class Agent:
     def reserve(self, market, now):
         if self.protection_only or not self.compatible():
             return False
-        cfg = self.cfg
         candle = market["closed_ms"]
         if self.sql.execute("SELECT 1 FROM decisions WHERE candle=?", (candle,)).fetchone():
             return False
+        self.prepare_context(market, now)
+        return self._reserve_context(candle, now)
+
+    def prepare_context(self, market, now):
         p = self.db.portfolio()
         last = self.sql.execute("SELECT action FROM decisions WHERE action IS NOT NULL "
                                 "ORDER BY candle DESC LIMIT 1").fetchone()
@@ -560,7 +572,7 @@ class Agent:
         try:
             if self.blocked():
                 raise RiskRejected("entries blocked")
-            if self.db.get_meta("stop_hour") == str(now // HOUR_MS):
+            if self.db.get_meta("stop_hour") == str(now // self.interval_ms):
                 raise RiskRejected("stop priority")
             limit = self.buy_size(p, market["ask"], market["spread_bps"])
         except RiskRejected as exc:
@@ -580,6 +592,9 @@ class Agent:
                                    entry=p.cost_basis / p.btc if p.btc else None,
                                    buy_limit_usdt=limit, last_action=last[0] if last else None,
                                    fee_rate=self.s.fee_rate, slippage_bps=self.s.max_slippage_bps))
+
+    def _reserve_context(self, candle, now):
+        cfg = self.cfg
         self.reservation = None
         day = arena_budget.utc_day() if self.acfg else datetime.fromtimestamp(
             now / 1000, timezone.utc).date().isoformat()
@@ -631,7 +646,7 @@ class Agent:
                 (experiment,agent,candle,day,context,version,tariff,requested,reason,requested_model,provider,reservation,
                  profile_sha256,messages_sha256,signal_id,decision_ms)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (cfg.experiment, self.name, candle, day,
-                    self.context, VERSION, tariff, int(reason == "pending"), reason, self.model,
+                    self.context, self.version, tariff, int(reason == "pending"), reason, self.model,
                     self.acfg.provider if self.acfg else "stub", self.reservation, self.profile_id,
                     self.message_hash, self.signal_id, now))
         self.candle = candle
@@ -692,7 +707,7 @@ class Agent:
                 self.record_charge(reservation, None, request_id)
             return None
         try:
-            action = validate(reply.content)
+            action = self.parse_response(reply.content)
         except ValueError:
             action = None
         i, o = reply.inputs, reply.outputs
@@ -726,7 +741,7 @@ class Agent:
                 reason = reply.rejection if reply.rejection == "invalid envelope" else "conflicting metadata"
             elif known and (i > self.cfg.max_input or o > self.acfg.tokens):
                 reason = "usage exceeds profile"
-            elif action == "BUY" and is_mozg and credits is None:
+            elif (action == "BUY" or self.version != VERSION) and is_mozg and credits is None:
                 reason = "unknown credits"
             elif (action == "BUY" or self.source == "demo") and not known:
                 reason = "unknown cost" if not is_mozg else "invalid usage"
@@ -785,19 +800,19 @@ class Agent:
                 or row["action"] != action or row["reason"] not in ("ready", "submitting")
                 or row["messages_sha256"] != self.message_hash or row["profile_sha256"] != self.profile_id):
             raise RiskRejected("decision changed")
-        if (now // HOUR_MS != self.initial_ms // HOUR_MS or now < self.initial_ms
+        if (now // self.interval_ms != self.initial_ms // self.interval_ms or now < self.initial_ms
                 or now - self.initial_ms > 15_000 or time.monotonic() > self.deadline
                 or q.timestamp < self.initial_quote_ms or abs(now - q.timestamp) > 15_000
                 or abs(now - self.initial_quote_ms) > 15_000
                 or (self.source in ("public", "demo") and (abs(time.time() * 1000 - q.timestamp) > 15_000
-                    or int(time.time() * 1000) // HOUR_MS != self.initial_ms // HOUR_MS))):
+                    or int(time.time() * 1000) // self.interval_ms != self.initial_ms // self.interval_ms))):
             raise RiskRejected("expired")
         if self.original != self.executor.instrument:
             raise RiskRejected("instrument changed")
         if action == "BUY":
             if self.blocked():
                 raise RiskRejected("entries blocked")
-            if self.db.get_meta("stop_hour") == str(now // HOUR_MS):
+            if self.db.get_meta("stop_hour") == str(now // self.interval_ms):
                 raise RiskRejected("stop priority")
             if self.buy_limit <= ZERO:
                 raise RiskRejected(self.entry_rejection or "initial buy limit")
@@ -886,7 +901,7 @@ class Agent:
             return
         if (self.db.get_meta("exit_pending") == "1"
                 or q.bid * p.btc <= p.cost_basis * (1 - self.s.stop_pct)):
-            self.db.set_meta("stop_hour", now // HOUR_MS)
+            self.db.set_meta("stop_hour", now // self.interval_ms)
             self.db.set_meta("exit_pending", "1")
             self.trade("SELL", q, now, stop=True)
             after = self.db.portfolio()

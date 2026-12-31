@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from .arena_budget import Budget
 from .models import D, ZERO
+from . import multi_context
 from .prompts import load_prompt, prompt_sha256
 
 VERSION = "spot-v1"
@@ -227,12 +228,18 @@ def _parse_decimal(value, *, positive=False, nonnegative=False):
     return number
 
 
+def system_prompt(context):
+    if isinstance(context, multi_context.Batch):
+        return load_prompt(multi_context.VERSION)
+    return PROMPT
+
+
 def messages(context):
-    return [{"role": "system", "content": PROMPT}, {"role": "user", "content": context}]
+    return [{"role": "system", "content": system_prompt(context)}, {"role": "user", "content": context}]
 
 
 def input_bound(context):
-    return len((PROMPT + context).encode("utf-8")) + 64
+    return len((system_prompt(context) + context).encode("utf-8")) + 64
 
 
 def schema_digest():
@@ -242,6 +249,8 @@ def schema_digest():
 
 def validate_context(context):
     """Closed, explicit schema for every model request; no free-form text."""
+    if isinstance(context, multi_context.Batch):
+        return multi_context.validate(context)
     if not isinstance(context, str) or len(context) > 512_000:
         raise ValueError("Некорректный контекст")
     try:
@@ -358,6 +367,7 @@ class Provider:
     reasoning_effort: str | None = None
     allow_network: bool = False
     reservation: str | None = None
+    multi_demo: bool = False
     transport: object | None = field(default=None, repr=False, compare=False)
 
     @classmethod
@@ -376,6 +386,12 @@ class Provider:
         import httpx2
         from openai import APIStatusError, AsyncOpenAI
 
+        if isinstance(context, multi_context.Batch):
+            if not self.multi_demo or self.name not in ("deepseek", "mozg"):
+                raise PermissionError("Требуется пакетный профиль Demo")
+            validate_context(context)
+        elif self.multi_demo:
+            raise ValueError("Требуется пакетный контекст")
         if self.name not in {"openai", "deepseek", "mozg"}:
             raise ValueError("Неизвестный LLM-провайдер")
         if type(tokens) is not int or tokens < 1:
