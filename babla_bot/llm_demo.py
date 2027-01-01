@@ -266,13 +266,17 @@ class DemoAgent(arena.Agent):
 
 async def session(agent, stopped, watchdog, once):
     while not stopped.is_set():
+        delay = agent.s.poll_seconds
         try:
-            agent.reconcile()
-            if stopped.is_set():
-                break
-            if hasattr(agent, "batch_cycle"):
-                await agent.batch_cycle(stopped, watchdog)
+            if hasattr(agent, "monitored_cycle"):
+                await agent.monitored_cycle(stopped, watchdog)
+                # Account for work since the last confirmed protection pass.
+                age = time.monotonic() - agent.last_protection
+                delay = max(0, delay - int(age))
             else:
+                agent.reconcile()
+                if stopped.is_set():
+                    break
                 await arena.cycle(agent.client, [agent], agent.cfg, stopped, watchdog)
         except (TradingHalt, ExchangeError, MarketDataError) as exc:
             agent.db.halt(str(exc))
@@ -281,7 +285,7 @@ async def session(agent, stopped, watchdog, once):
                 raise
         if once:
             break
-        for _ in range(agent.s.poll_seconds):
+        for _ in range(delay):
             if stopped.is_set():
                 return
             await asyncio.sleep(1)

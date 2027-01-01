@@ -1,5 +1,53 @@
 # Мультивалютный Demo-режим babla_bot: отчёт о реализации
 
+## Проверка 01.01.2027
+
+**Причина `InvalidOperation`:** Bybit Demo возвращает для запрошенных валют без
+активов строку монеты с `walletBalance=""`, `locked=""`, `borrowAmount=""`,
+`accruedInterest=""`, `totalOrderIM=""`, `totalPositionIM=""`, `bonus=""`,
+`equity=""`, `usdValue=""` и `spotBorrow="0"`. Первое падение было на
+`Decimal(coin["walletBalance"])`. Случай воспроизведён для обоих UID.
+Теперь только полностью пустая строка без актива считается нулевой; неполные,
+нечисловые, отрицательные, `NaN` и бесконечные суммы блокируются с указанием
+операции, поля, монеты и категории. `availableToWithdraw` и
+`availableToBorrow` в расчёте не участвуют: официальная документация помечает
+их устаревшими для UNIFIED. См. [Bybit Wallet Balance](https://bybit-exchange.github.io/docs/v5/account/wallet-balance).
+
+Полный изолированный `pytest -q` прошёл, включая регрессию пустой Demo строки
+и проверки частично пустых, `null`, некорректных и неконечных значений.
+`git diff --check` чист. Оба приватных `--inspect-demo` завершились с кодом 0:
+все 10 пар доступны, комиссия taker `0.001`, минимальная стоимость ордера
+`5 USDT`, фильтры и спред прошли проверку. Demo UID соответствуют своим
+файлам и различаются; свободный спотовый USDT покрывает выделенные `10 USDT`
+каждого агента. Открытых заявок проверка не обнаружила. Сверка была только
+на чтение, рабочие БД и `wallet_baseline` не менялись.
+Публичный `--inspect-market` отдельно прошёл 10/10 пар у каждого агента.
+Read-only проверка локального журнала расходов на 01.01.2027 UTC показала
+0 вызовов сегодня и 0 неразрешённых расходов для обоих ключей; настроенный
+дневной предел составляет 40 запросов на ключ. Фактический тариф и месячный
+лимит нового real-профиля не подтверждены из текущих stub-конфигураций.
+
+**Двухчасовой запуск пока заблокирован конфигурацией.** Оба файла сейчас
+содержат `ARENA_PROVIDER_MODE=stub`, без `MULTI_PROMPT=spot-v2-multi`,
+подтверждения платных вызовов и обязательных тарифов/курса для real.
+У GPT дополнительно `MULTI_MAX_CREDITS=0`, тогда как новый профиль требует
+положительный лимит. При прямой проверке нового профиля оба агента получают
+`Требуется новый профиль spot-v2-multi`. `--inspect-demo` проверяет защитный
+режим и потому этот блокер не выявляет. Значения расходов, тарифов и
+подтверждения не назначались автоматически. Для завершения подготовки
+оператору нужно заполнить эти параметры и повторить офлайн проверку профиля;
+после этого использовать команды ниже. Состояние конфигураций описано в
+[configuration.md](configuration.md).
+
+```bash
+./.venv/bin/python -m babla_bot multi-demo --experiment demo-multi-ds-20261231 --env-file .env.multi.ds --inspect-market
+./.venv/bin/python -m babla_bot multi-demo --experiment demo-multi-gpt-20261231 --env-file .env.multi.gpt --inspect-market
+./.venv/bin/python -m babla_bot multi-demo --experiment demo-multi-ds-20261231 --env-file .env.multi.ds --inspect-demo
+./.venv/bin/python -m babla_bot multi-demo --experiment demo-multi-gpt-20261231 --env-file .env.multi.gpt --inspect-demo
+./.venv/bin/python -m babla_bot multi-demo --experiment demo-multi-ds-20261231 --env-file .env.multi.ds --seconds 7200 --confirm-demo
+./.venv/bin/python -m babla_bot multi-demo --experiment demo-multi-gpt-20261231 --env-file .env.multi.gpt --seconds 7200 --confirm-demo
+```
+
 ## Проверка параллельного запуска 31.12.2026
 
 **Причина скрытого `RuntimeError`:** в коде единственное место создания этого

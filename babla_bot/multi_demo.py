@@ -1,11 +1,13 @@
 """Opt-in batched LLM experiment, exclusively Bybit Demo spot."""
 import asyncio
 import json
+import sys
 import time
 from collections import Counter
 from dataclasses import asdict, astuple, dataclass, replace
 
-from . import arena, llm_demo, multi_context
+from . import arena, hybrid, llm_demo, multi_context
+from .demo_metrics import DemoMetrics
 from .exchange import BybitClient, ExchangeError
 from .execution import TradingHalt, SubmissionAborted, create_private_executor
 from .models import D, ZERO, Portfolio, floor_step
@@ -50,9 +52,34 @@ def options(env):
                       int(env.get("MULTI_POSITIONS", 1)), env.get("MULTI_FEE_SOURCE", "demo"))
 
 
+VERSIONS = (multi_context.VERSION, multi_context.HYBRID, multi_context.FLEX)
+BATCHES = {
+    multi_context.HYBRID: multi_context.HybridBatch,
+    multi_context.FLEX: multi_context.FlexBatch,
+    "prompt": multi_context.PromptTrialBatch,
+    "selection": multi_context.FlexBatch,
+}
+
+
+def select_batch(doc, rows, mode):
+    """Prompt trial keeps v3 JSON. Selection trial keeps v4 fields and prompt."""
+    if mode == multi_context.VERSION:
+        return rows, doc, multi_context.Batch
+    selected = hybrid.shortlist(rows, doc["active"])
+    schema = multi_context.HYBRID if mode in (multi_context.HYBRID, "prompt") else multi_context.FLEX
+    return selected, hybrid.compact(doc, selected, schema), BATCHES[mode]
+
+
+def schema_hash(version):
+    market = {multi_context.VERSION: multi_context.MARKET,
+              multi_context.HYBRID: multi_context.HYBRID_MARKET,
+              multi_context.FLEX: multi_context.FLEX_MARKET}[version]
+    return arena.digest(arena.encode([sorted(multi_context.FIELDS), sorted(market)]))
+
+
 def configure(env, experiment, protect=False):
-    if not protect and env.get("MULTI_PROMPT") != multi_context.VERSION:
-        raise ValueError("Требуется новый профиль spot-v2-multi")
+    if not protect and env.get("MULTI_PROMPT") not in VERSIONS:
+        raise ValueError("Неизвестный MULTI_PROMPT")
     if env.get("ARENA_INTERVAL_SECONDS") and not protect:
         raise ValueError("В multi-demo задайте MULTI_MINUTES и MULTI_DECISION_MINUTES без ARENA_INTERVAL_SECONDS")
     cfg = llm_demo.configure(env, experiment, protect=protect)
@@ -65,6 +92,13 @@ def configure(env, experiment, protect=False):
         return cfg
     if not env.get("BOT_INITIAL_CAPITAL_USDT"):
         raise ValueError("Укажите BOT_INITIAL_CAPITAL_USDT для нового профиля")
+    cfg.multi_version = env["MULTI_PROMPT"]
+    trial = env.get("MULTI_AB") or None
+    if trial and (cfg.multi_version != multi_context.FLEX or trial not in ("prompt", "selection")):
+        raise ValueError("MULTI_AB=prompt или selection доступен только с spot-v4-flex")
+    cfg.screen_mode = trial or cfg.multi_version
+    if cfg.multi_version != multi_context.VERSION and cfg.count < hybrid.MIN_BARS:
+        raise ValueError("Для v3/v4 задайте ARENA_CANDLES=60..100")
     spec = cfg.multi = options(env)
     name = next(iter(cfg.providers))
     if (not D("9.98") <= cfg.settings.initial_capital <= 10 or not 2 <= cfg.count <= 100
@@ -123,7 +157,7 @@ def inspect_market(env, experiment=None):
                     raise TradingHalt("Комиссия выше лимита")
                 state = Portfolio(risk.initial_capital)
                 size_buy(state, q.ask, inst, risk, q.spread_bps)
-            print(arena.encode(dict(symbol=symbol, status="Trading", turnover_24h=volumes[symbol],
+            print(arena.encode(dict(symbol=symbol, status="Trading", turnover_24h=volumes.get(symbol, ZERO),
                                     spread_bps=q.spread_bps, **asdict(inst), liquid=liquid,
                                     demo_read=bool(experiment), fee=fee)))
             failures += int(not liquid)
@@ -156,19 +190,25 @@ class MultiAgent(llm_demo.DemoAgent):
     def _profile(self, cfg):
         super()._profile(cfg)
         if cfg.multi:
+            self.version = cfg.multi_version
             self.approved_config.update(wallet_id=cfg.wallet_id, multi=asdict(cfg.multi), interval=cfg.multi.decision_minutes * 60,
                                         version=self.version, prompt_sha256=arena.arena_ai.prompt_sha256(self.version),
-                                        schema=self.version, schema_sha256=arena.digest(arena.encode(
-                                            [sorted(multi_context.FIELDS), sorted(multi_context.MARKET)])))
+                                        schema=self.version, schema_sha256=schema_hash(self.version))
+            if self.version == multi_context.FLEX:
+                self.approved_config["screen_mode"] = cfg.screen_mode
+                if cfg.screen_mode == "prompt":
+                    self.approved_config.update(schema=multi_context.HYBRID, schema_sha256=schema_hash(multi_context.HYBRID))
             self.proposed = arena.encode(self.approved_config)
             self.profile_id = arena.digest(self.proposed)
             self.approved_config = json.loads(self.proposed)
 
     def open_storage(self, path, cfg, saved):
+        if self.protection_only and saved["version"] in VERSIONS:
+            self.version = saved["version"]
         data = saved.get("multi")
         if (not data or saved["version"] != self.version or self.name not in saved["agents"]
                 or saved.get("wallet_id") != cfg.wallet_id):
-            raise ValueError("Нужен профиль spot-v2-multi того же агента")
+            raise ValueError("Нужен профиль multi-demo того же агента")
         self.spec = Experiment(**{**data, "symbols": tuple(data["symbols"])})
         self.interval_ms = self.spec.decision_minutes * 60000
         if self.protection_only:
@@ -179,9 +219,19 @@ class MultiAgent(llm_demo.DemoAgent):
         super().__init__(stack, cfg, client=client)
         if self.db.get_meta("demo_wallet") != cfg.wallet_id:
             raise TradingHalt("UID Demo не совпадает с заявленным")
+        if not self.protection_only:
+            self.provider = replace(self.provider, on_dispatch=self.dispatched)
+        self.metrics = DemoMetrics(self.emit)
+        if isinstance(self.client, BybitClient):
+            self.client.demo_metrics = self.metrics
+            for sdk in (self.client.private, self.client.public):
+                # pybit may sleep even on its last attempt and mask the original retCode.
+                sdk.retry_codes = set()
+                sdk.timeout = min(4, sdk.timeout)
         self.client.minutes = self.spec.minutes
-        self.executor.instruments = {}
-        for symbol in self.spec.symbols:
+        first = self.spec.symbols[0]
+        self.executor.instruments = {first: self.executor.instrument}
+        for symbol in self.spec.symbols[1:]:
             self.client._demo_symbol = symbol
             self.executor.instruments[symbol] = self.client.get_instrument()
         self.executor.select(self.spec.symbols[0])
@@ -190,6 +240,7 @@ class MultiAgent(llm_demo.DemoAgent):
         self.chosen = None
         self.quotes = {}
         self.last_protection = time.monotonic()
+        self.confirmed = False
 
     def compatible(self):
         if (not self.protection_only and (self.cfg.multi != self.spec
@@ -205,6 +256,7 @@ class MultiAgent(llm_demo.DemoAgent):
         if now < last or abs(now - time.time() * 1000) > 5000:
             raise TradingHalt("Требуется сверка часов")
         if self.s.watchdog_seconds and now - last > self.s.watchdog_seconds * 1000:
+            self.emit(operation="data_gap", age_ms=now - last)
             (self.root / "BLOCK_ENTRIES").touch()
         self.db.set_meta("last_ms", now)
         return now
@@ -240,6 +292,23 @@ class MultiAgent(llm_demo.DemoAgent):
                                bids={s: quote.bid for s, quote in self.quotes.items()}))
 
     def protect_assets(self, watchdog):
+        started = time.monotonic()
+        previous = self.last_protection
+        try:
+            return self._protect_assets(watchdog)
+        finally:
+            end = time.monotonic()
+            self.emit(operation="protect_assets", duration_ms=int(1000 * (end - started)),
+                      previous_age_ms=int(1000 * (started - previous)),
+                      fresh_age_ms=self.protection_age(end),
+                      confirmed=self.last_protection != previous)
+
+    def protection_age(self, now):
+        if not self.confirmed:
+            return None
+        return int(1000 * (now - self.last_protection))
+
+    def _protect_assets(self, watchdog):
         self.active = self.active_symbol()
         for symbol, (qty, _) in self.db.assets().items():
             if qty:
@@ -258,6 +327,7 @@ class MultiAgent(llm_demo.DemoAgent):
             self.db.set_meta("exit_pending", "0")
             self.mark(None, now)
         self.last_protection = time.monotonic()
+        self.confirmed = True
         if watchdog:
             watchdog.touch()
         return now
@@ -296,7 +366,9 @@ class MultiAgent(llm_demo.DemoAgent):
             raise SubmissionAborted("liquidity changed")
 
     def parse_response(self, content):
-        action, self.chosen = multi_context.decision(content, self.spec.symbols, self.active)
+        action, self.chosen = multi_context.decision(content, self.listed, self.active)
+        if self.version != multi_context.VERSION and action == "BUY" and self.active:
+            raise ValueError("position priority")
         self.db.set_meta("decision:" + str(self.candle), self.chosen or "")
         return action
 
@@ -310,9 +382,11 @@ class MultiAgent(llm_demo.DemoAgent):
         super().check_signal(action, q, now, reserved=reserved)
 
     def schema_matches(self, expected):
-        return (expected["version"] == expected["schema"] == self.version
-                and expected["schema_sha256"] == arena.digest(arena.encode(
-                    [sorted(multi_context.FIELDS), sorted(multi_context.MARKET)])))
+        mode = getattr(self.cfg, "screen_mode", self.version)
+        schema = multi_context.HYBRID if mode == "prompt" else self.version
+        return (expected["version"] == self.version and expected["schema"] == schema
+                and expected.get("screen_mode", self.version) == mode
+                and expected["schema_sha256"] == schema_hash(schema))
 
     def limits(self, symbol, q):
         self.executor.select(symbol)
@@ -328,6 +402,12 @@ class MultiAgent(llm_demo.DemoAgent):
             return ZERO, str(exc)
 
     def prepare_batch(self, closed, now):
+        if (self.version != multi_context.VERSION and not self.active
+                and (self.blocked() or self.db.get_meta("stop_hour") == str(closed // self.interval_ms))):
+            self.context = None
+            self.diagnostic.update(reason="entries blocked", listed=(), skipped=len(self.spec.symbols),
+                                   risk_rejection="entries blocked")
+            return now
         data = {}
         for symbol in self.spec.symbols:
             self.executor.select(symbol)
@@ -342,7 +422,9 @@ class MultiAgent(llm_demo.DemoAgent):
             if self.spec.fee_source == "demo" and self.client.fee_rate() > self.s.fee_rate:
                 raise TradingHalt("Ставка Demo выше профиля")
         volumes = turnover(self.client)
-        for symbol in self.spec.symbols:
+        # Keep the active book freshest for the priority stop check.
+        ordered = sorted(self.spec.symbols, key=lambda symbol: symbol == self.active)
+        for symbol in ordered:
             self.executor.select(symbol)
             self.quotes[symbol] = self.client.get_quote()
         now = self.clock()
@@ -372,7 +454,7 @@ class MultiAgent(llm_demo.DemoAgent):
             else:
                 self.sizes[symbol] = self.limits(symbol, q)
             markets.append(dict(symbol=symbol, bid=q.bid, ask=q.ask, spread_bps=round(q.spread_bps, 4),
-                                turnover_24h=volumes[symbol], eligible=bool(self.sizes[symbol][0]),
+                                turnover_24h=volumes.get(symbol, ZERO), eligible=bool(self.sizes[symbol][0]),
                                 change_pct=round((bars[-1][3] / bars[0][0] - 1) * 100, 5),
                                 range_pct=round((max(b[1] for b in bars) / min(b[2] for b in bars) - 1) * 100, 5),
                                 min_qty=inst.min_qty, min_usdt=inst.min_notional, ohlcv=bars))
@@ -386,12 +468,65 @@ class MultiAgent(llm_demo.DemoAgent):
             self.sell_limit = self.sell_size(self.db.portfolio(), self.quotes[self.active].bid)
             self.position = astuple(self.db.portfolio())
         equity = p.cash + sum((qty * self.quotes[s].bid for s, (qty, _) in self.assets_before.items() if qty), ZERO)
-        self.context = multi_context.Batch(arena.encode(dict(
+        doc = dict(
             schema=self.version, minutes=self.spec.minutes, closed_ms=closed, markets=markets,
             positions={s: pair for s, pair in self.assets_before.items() if pair[0]},
             active=self.active, cash_usdt=p.cash, equity_usdt=equity, entries_left=self.remaining(now),
-            fee_rate=self.s.fee_rate, slippage_bps=self.s.max_slippage_bps, stop_pct=self.s.stop_pct)))
+            fee_rate=self.s.fee_rate, slippage_bps=self.s.max_slippage_bps, stop_pct=self.s.stop_pct)
+        mode = self.cfg.screen_mode
+        rows = [hybrid.screen(m, *self.sizes[m["symbol"]], self.s.fee_rate,
+                              self.s.max_slippage_bps, active=m["symbol"] == self.active,
+                              holding=self.assets_before[m["symbol"]][0],
+                              flexible=mode in (multi_context.FLEX, "selection"),
+                              legacy_selection=mode == "selection") for m in markets]
+        for row in rows:
+            rejection = self.sizes[row["symbol"]][1]
+            row["risk_rejection"] = rejection
+            if mode == multi_context.VERSION:
+                row["reason"] = rejection
+        selected, doc, batch = select_batch(doc, rows, mode)
+        if self.active and not selected:
+            raise TradingHalt("Требуется контекст активной позиции")
+        self.diagnostic.update(screen_mode=mode,
+                               candidates=sum(r["eligible"] and r["reason"] in (None, "rank") for r in rows),
+                               regimes=Counter(r["regime"] for r in rows))
+        self.listed = tuple(row["symbol"] for row in selected)
+        self.diagnostic["sell_limit_base"] = self.sell_limit
+        self.diagnostic.update(checked=len(rows), eligible=sum(row["eligible"] for row in rows),
+                               excluded=Counter(row["reason"] for row in rows if row["reason"]),
+                               active=self.active, listed=self.listed, markets=rows,
+                               max_quote_age_ms=max(abs(now - q.timestamp) for q in self.quotes.values()))
+        try:
+            self.context = batch(arena.encode(doc)) if selected else None
+        except ValueError:
+            raise TradingHalt("Ошибка проверки контекста multi-demo") from None
+        if self.context:
+            prompt = arena.arena_ai.system_prompt(self.context)
+            self.diagnostic["context_sha256"] = arena.digest(self.context)
+            self.diagnostic["input_bytes"] = len((prompt + self.context).encode("utf-8"))
+        if time.monotonic() < self.deadline:
+            self.last_protection = time.monotonic()
+            if self.watchdog:
+                self.watchdog.touch()
         return now
+
+    def dispatched(self):
+        self.diagnostic["sent"] = True
+
+    def skip(self, close, now, reason):
+        # Record the window once, without ever touching the paid-call journal.
+        with self.sql:
+            self.sql.execute("""INSERT INTO decisions
+                (experiment,agent,candle,version,requested,reason,profile_sha256,decision_ms)
+                VALUES(?,?,?,?,0,?,?,?)""",
+                (self.cfg.experiment, self.name, close, self.version, reason, self.profile_id, now))
+
+    def emit(self, **fields):
+        try:
+            print(arena.encode(dict(agent=self.name, **fields)), file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            # A broken log stream must not interrupt stop checks or order recovery.
+            pass
 
     def credits_used(self):
         return sum((D(row[0]) for row in self.sql.execute(
@@ -403,18 +538,68 @@ class MultiAgent(llm_demo.DemoAgent):
             return False
         return not self.spec.credits or self.credits_used() < self.spec.credits
 
+    async def monitored_cycle(self, stopped, watchdog):
+        self.metrics.reset()
+        started = time.monotonic()
+        try:
+            self.reconcile()
+            if not stopped.is_set():
+                await self.batch_cycle(stopped, watchdog)
+        finally:
+            end = time.monotonic()
+            self.emit(operation="cycle", calls=sum(self.metrics.operations.values()),
+                      operations=self.metrics.operations, retries=self.metrics.retries,
+                      duration_ms=int((end - started) * 1000),
+                      fresh_age_ms=self.protection_age(end))
+
     async def batch_cycle(self, stopped, watchdog):
         self.stopped = stopped
         self.watchdog = watchdog
         now = self.protect_assets(watchdog)
         close = now // self.interval_ms * self.interval_ms
-        if (stopped.is_set() or self.protection_only or self.db.get_meta("exit_pending") == "1"
-                or not self.compatible() or self.disabled() or not self.request_allowed()
+        if (stopped.is_set() or self.protection_only
                 or self.sql.execute("SELECT 1 FROM decisions WHERE candle>=?", (close,)).fetchone()):
             return
+        self.diagnostic = dict(window=close, active=self.active, sent=False, checked=0, eligible=0,
+                               minutes=self.spec.minutes, candles=self.cfg.count, version=self.version,
+                               candidates=0, risk_rejection=None, action=None, symbol=None,
+                               regimes={}, excluded={}, listed=(), markets=[])
+        try:
+            if self.db.get_meta("exit_pending") == "1":
+                self.diagnostic["reason"] = "stop priority"
+            elif not self.compatible() or self.disabled():
+                self.diagnostic["reason"] = "disabled or incompatible"
+            elif not self.request_allowed():
+                self.skip(close, now, "request or credit limit")
+            else:
+                await self.evaluate_window(close, now)
+        except (TradingHalt, ExchangeError, ValueError, ArithmeticError) as exc:
+            self.diagnostic["failure"] = type(exc).__name__
+            self.diagnostic["reason"] = "market or reconciliation failure"
+            if isinstance(exc, (ValueError, ArithmeticError)):
+                raise TradingHalt("Ошибка входных данных multi-demo") from None
+            raise
+        finally:
+            row = self.sql.execute("SELECT action,reason FROM decisions WHERE candle=?", (close,)).fetchone()
+            self.diagnostic["valid"] = bool(row and row["action"])
+            self.diagnostic["confirmed_age_ms"] = self.protection_age(time.monotonic())
+            if row:
+                self.diagnostic.update(reason=row["reason"], action=row["action"], symbol=self.chosen if row["action"] else None)
+            self.emit(**self.diagnostic)
+
+    async def evaluate_window(self, close, now):
+        stopped, watchdog = self.stopped, self.watchdog
         now = self.prepare_batch(close, now)
-        if (now is None or stopped.is_set() or not self.compatible() or time.monotonic() >= self.deadline
-                or not self._reserve_context(close, now)):
+        if now is None:
+            self.diagnostic["reason"] = "stop priority"
+            return
+        if self.context is None:
+            self.skip(close, now, self.diagnostic.get("reason", "no candidates"))
+            return
+        if stopped.is_set() or not self.compatible() or time.monotonic() >= self.deadline:
+            self.diagnostic["reason"] = "expired or disabled"
+            return
+        if not self._reserve_context(close, now):
             return
         task = asyncio.create_task(self.ask())
         try:
@@ -447,12 +632,16 @@ class MultiAgent(llm_demo.DemoAgent):
             self.position = astuple(replace(self.snapshot, btc=qty, cost_basis=cost))
             self.buy_limit, self.entry_rejection = self.sizes[symbol]
             if action == "BUY" and not self.buy_limit:
+                self.diagnostic["risk_rejection"] = self.entry_rejection
                 self.finish(self.entry_rejection)
                 return
             fresh = self.client.get_quote()
             end = self.clock()
             verify_quote(fresh, end, self.original)
             self.trade(action, fresh, end)
+            outcome = self.sql.execute("SELECT reason,link FROM decisions WHERE candle=?", (close,)).fetchone()
+            if outcome["reason"] != "ready" and not outcome["link"]:
+                self.diagnostic["risk_rejection"] = outcome["reason"]
             if not stopped.is_set() and not self.db.pending_orders():
                 self.quotes[symbol] = fresh
                 self.mark(fresh, end)
@@ -471,7 +660,7 @@ def result(experiment):
         raw = (path.parent / "profile.json").read_text()
         cfg = json.loads(raw)
         if (arena.digest(raw) != db.get_meta("profile_sha256") or cfg["experiment"] != experiment
-                or cfg["version"] != multi_context.VERSION or db.get_meta("mode") != "demo"):
+                or cfg["version"] not in VERSIONS or db.get_meta("mode") != "demo"):
             raise ValueError("Несовместимый профиль Demo")
         sql = db.conn
         sql.execute("BEGIN")
@@ -512,7 +701,8 @@ def result(experiment):
                        decision_windows=len(rows),
                        actions=Counter(r["action"] for r in calls if r["action"]),
                        trades=Counter(r["symbol"] for r in db.orders() if db.fill_ids(r["link"])),
-                       rejected=Counter(r["reason"] for r in rows if r["reason"] not in ("Filled", "held")),
+                       skipped=Counter(r["reason"] for r in rows if not r["requested"]),
+                       rejected=Counter(r["reason"] for r in rows if r["reason"] not in ("Filled", "held", "no candidates")),
                        assets=assets, cash_usdt=p.cash, realized_usdt=p.realized_pnl,
                        unrealized_usdt=None if equity is None else equity-p.cash-sum(a["cost_usdt"] for a in assets.values()),
                        equity_usdt=equity, fees=dict(fees), max_drawdown=drawdown, unit=unit,

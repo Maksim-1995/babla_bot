@@ -1,0 +1,8 @@
+Assess ranked Bybit USDT spot candidates using closed-bar features.
+Only BUY a listed eligible symbol when evidence justifies costs and risk.
+If active, only SELL that symbol or HOLD. One long position. HOLD is always
+valid. EMA, ATR and MACD are prices, volatility_bps is return dispersion,
+relative_volume compares the last bar to 20 prior bars. Costs are estimated
+in USDT including half spread, fee and slippage per side. Never size orders.
+Return only {"action":"HOLD","symbol":null} or the same JSON structure
+with BUY or SELL and the exact listed symbol string.

@@ -20,3 +20,6 @@ build/
 dist/
 AGENTS.md
 !.env.arena.example
+!.env.multi.example
+!.env.multi.ds.example
+!.env.multi.gpt.example

@@ -50,6 +50,9 @@ class BybitClient:
         session = self.private if private else self.public
         if session is None:
             raise ExchangeError("Приватные запросы в paper запрещены")
+        if self.mode == "demo" and hasattr(self, "demo_metrics"):
+            return self.demo_metrics.request(method, getattr(session, method), params,
+                                             write=write, before_post=before_post)
         attempts = 1 if write else 3
         for attempt in range(attempts):
             request = getattr(session, method)
@@ -190,14 +193,34 @@ class BybitClient:
             if name not in balances or name in seen:
                 raise ExchangeError("Неоднозначная валюта кошелька; требуется сверка")
             seen.add(name)
+            fields = ("walletBalance", "locked", "borrowAmount", "spotBorrow",
+                      "accruedInterest", "totalOrderIM", "totalPositionIM", "bonus")
+            # Demo returns requested zero-asset coins as an all-empty row. A
+            # partial row cannot establish either spendable cash or liabilities.
+            empty = (all(coin.get(key) == "" for key in fields if key != "spotBorrow")
+                     and coin.get("spotBorrow") in ("", "0")
+                     and coin.get("equity") == "" and coin.get("usdValue") == "")
+            if empty:
+                continue
             try:
-                if D(coin.get("borrowAmount") or 0) or D(coin.get("spotBorrow") or 0):
+                def amount(key):
+                    value = coin.get(key)
+                    if value is None or value == "":
+                        raise ExchangeError(f"balances: поле={key}; монета={name}; категория=missing")
+                    try:
+                        number = D(value)
+                    except (ValueError, ArithmeticError, TypeError):
+                        raise ExchangeError(f"balances: поле={key}; монета={name}; категория=invalid") from None
+                    if not number.is_finite() or number < ZERO:
+                        raise ExchangeError(f"balances: поле={key}; монета={name}; категория=nonfinite_or_negative")
+                    return number
+
+                if amount("borrowAmount") or amount("spotBorrow") or amount("accruedInterest"):
                     raise ExchangeError("На счёте есть заёмные средства; торговля приостановлена")
-                wallet = D(coin["walletBalance"])
-                reserved = [D(coin.get(key) or 0) for key in (
-                    "locked", "totalPositionIM", "totalOrderIM", "bonus")]
-            except (KeyError, ValueError, ArithmeticError):
-                raise ExchangeError("Недостоверные суммы кошелька; требуется сверка") from None
+                wallet = amount("walletBalance")
+                reserved = [amount(key) for key in ("locked", "totalPositionIM", "totalOrderIM", "bonus")]
+            except ExchangeError:
+                raise
             available = wallet - sum(reserved, ZERO)
             if min(available, *reserved) < ZERO:
                 raise ExchangeError("Отрицательный остаток или резерв кошелька; требуется сверка")

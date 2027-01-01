@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Callable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -229,8 +230,11 @@ def _parse_decimal(value, *, positive=False, nonnegative=False):
 
 
 def system_prompt(context):
+    if isinstance(context, (multi_context.FlexBatch, multi_context.PromptTrialBatch)):
+        return load_prompt(multi_context.FLEX)
     if isinstance(context, multi_context.Batch):
-        return load_prompt(multi_context.VERSION)
+        return load_prompt(multi_context.HYBRID if isinstance(context, multi_context.HybridBatch)
+                           else multi_context.VERSION)
     return PROMPT
 
 
@@ -369,6 +373,7 @@ class Provider:
     reservation: str | None = None
     multi_demo: bool = False
     transport: object | None = field(default=None, repr=False, compare=False)
+    on_dispatch: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def from_env(cls, name, env):
@@ -457,6 +462,10 @@ class Provider:
             if self.thinking == "enabled" and self.reasoning_effort:
                 params["reasoning_effort"] = self.reasoning_effort
 
+        async def dispatch(request):
+            if self.on_dispatch:
+                self.on_dispatch()
+
         async def filter_response(response):
             # The SDK debug logger reads this header before returning a response.
             if not safe_id(response.headers.get("x-request-id"), (self.key,)):
@@ -464,7 +473,7 @@ class Provider:
 
         http_client = httpx2.AsyncClient(transport=transport, trust_env=False,
                                          follow_redirects=False,
-                                         event_hooks={"response": [filter_response]})
+                                         event_hooks={"request": [dispatch], "response": [filter_response]})
         with _sdk_env_guard():
             client = AsyncOpenAI(api_key=self.key, base_url=self.url, timeout=timeout,
                                  max_retries=0, http_client=http_client)

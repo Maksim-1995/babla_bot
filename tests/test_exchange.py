@@ -102,12 +102,45 @@ def test_get_has_bounded_retries(sdk):
 
 def test_wallet_subtracts_locked_margin_and_bonus_and_rejects_borrow(sdk):
     client = demo_client()
-    coin = dict(coin="USDT", walletBalance="20", locked="3", totalOrderIM="2", totalPositionIM="1", bonus="4", borrowAmount="0", spotBorrow="0")
+    coin = dict(coin="USDT", walletBalance="20", locked="3", totalOrderIM="2", totalPositionIM="1", bonus="4", borrowAmount="0", spotBorrow="0", accruedInterest="0")
     client.private.get_wallet_balance.return_value = ok({"list": [{"coin": [coin]}]})
     assert client.balances()["USDT"] == 10
     assert client.wallet_usdt == 20
     coin["spotBorrow"] = "1"
     with pytest.raises(ExchangeError, match="заёмные"):
+        client.balances()
+
+
+def test_demo_all_empty_coin_row_is_zero(sdk):
+    client = demo_client()
+    empty = dict(coin="BTC", walletBalance="", locked="", borrowAmount="",
+                 spotBorrow="0", accruedInterest="", totalOrderIM="",
+                 totalPositionIM="", bonus="", equity="", usdValue="",
+                 availableToWithdraw="", availableToBorrow="")
+    funded = dict(coin="USDT", walletBalance="20", locked="0", borrowAmount="0",
+                  spotBorrow="0", accruedInterest="0", totalOrderIM="0",
+                  totalPositionIM="0", bonus="0", availableToWithdraw="",
+                  availableToBorrow="")
+    client.private.get_wallet_balance.return_value = ok({"list": [{"coin": [empty, funded]}]})
+    assert client.balances() == {"BTC": D(0), "USDT": D(20)}
+
+
+@pytest.mark.parametrize("field,value", [
+    ("walletBalance", ""), ("walletBalance", None), ("walletBalance", "bogus"),
+    ("walletBalance", "NaN"), ("walletBalance", "Infinity"),
+    ("locked", ""), ("locked", None), ("locked", "NaN"),
+    ("borrowAmount", ""), ("borrowAmount", "Infinity"),
+    ("spotBorrow", ""), ("accruedInterest", ""),
+    ("totalOrderIM", ""), ("totalPositionIM", ""),
+])
+def test_active_coin_requires_complete_finite_accounting(sdk, field, value):
+    client = demo_client()
+    coin = dict(coin="USDT", walletBalance="10", locked="0", borrowAmount="0",
+                spotBorrow="0", accruedInterest="0", totalOrderIM="0",
+                totalPositionIM="0", bonus="0")
+    coin[field] = value
+    client.private.get_wallet_balance.return_value = ok({"list": [{"coin": [coin]}]})
+    with pytest.raises(ExchangeError, match=f"поле={field}; монета=USDT"):
         client.balances()
 
 
