@@ -230,6 +230,8 @@ def _parse_decimal(value, *, positive=False, nonnegative=False):
 
 
 def system_prompt(context):
+    if isinstance(context, multi_context.ExperimentalBatch):
+        return load_prompt(multi_context.EXPERIMENTAL)
     if isinstance(context, (multi_context.FlexBatch, multi_context.PromptTrialBatch)):
         return load_prompt(multi_context.FLEX)
     if isinstance(context, multi_context.Batch):

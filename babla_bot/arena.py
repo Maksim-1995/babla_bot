@@ -58,7 +58,7 @@ class RealAgentConfig:
 
 
 class Config:
-    def __init__(self, env, *, only_agent=None):
+    def __init__(self, env, *, only_agent=None, experimental_demo=False):
         def get(key, default=None):
             value = env.get("ARENA_" + key)
             return default if value is None else value
@@ -113,7 +113,15 @@ class Config:
                 or self.change not in {"initial", "safety", "risk", "provider", "cost", "prompt", "code"}):
             raise ValueError("Некорректная ссылка или причина изменения профиля")
         capital = dec("INITIAL_BALANCE", 10)
-        self.settings = Settings(initial_capital=capital, max_position_usdt=min(capital, D("9.50")))
+        if experimental_demo:
+            if only_agent not in ("deepseek", "gpt"):
+                raise ValueError("Experimental требует одного Demo-агента")
+            # 25 × (2% stop + two fees + two slippages + maximum spread).
+            self.settings = Settings(mode="demo", experimental_demo=True, initial_capital=capital,
+                                     max_position_usdt=D("25"), risk_per_trade_usdt=D("0.625"),
+                                     max_daily_loss_usdt=D("0.625"))
+        else:
+            self.settings = Settings(initial_capital=capital, max_position_usdt=min(capital, D("9.50")))
         self.count = integer("CANDLES", 24)
         self.timeout = float(dec("TIMEOUT_SECONDS", 12))
         self.max_input = integer("MAX_INPUT_TOKENS", 512_000)

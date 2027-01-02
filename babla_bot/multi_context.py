@@ -7,6 +7,7 @@ from .models import D
 VERSION = "spot-v2-multi"
 HYBRID = "spot-v3-hybrid"
 FLEX = "spot-v4-flex"
+EXPERIMENTAL = "spot-v5-experimental"
 HYBRID_MARKET = {"symbol", "eligible", "regime", "close", "ema9", "ema21", "ema50",
                  "rsi14", "atr14", "macd", "signal", "relative_volume", "volatility_bps",
                  "spread_bps", "limit_usdt", "entry_cost_usdt", "exit_cost_usdt", "min_usdt"}
@@ -54,14 +55,16 @@ def validate(context):
         raise ValueError("invalid batch")
     hybrid = isinstance(context, HybridBatch)
     flex = isinstance(context, FlexBatch)
-    schema = FLEX if flex else HYBRID if hybrid else VERSION
+    experimental = isinstance(context, ExperimentalBatch)
+    schema = EXPERIMENTAL if experimental else FLEX if flex else HYBRID if hybrid else VERSION
+    limit = 5 if experimental else (3 if hybrid else 10)
     market_fields = FLEX_MARKET if flex else HYBRID_MARKET
     doc = json.loads(context, object_pairs_hook=unique)
     if (type(doc) is not dict or set(doc) != FIELDS or doc["schema"] != schema
             or type(doc["minutes"]) is not int or doc["minutes"] not in (5, 15, 30, 60)
             or type(doc["closed_ms"]) is not int or doc["closed_ms"] % (60000 * doc["minutes"])
             or type(doc["entries_left"]) is not int or doc["entries_left"] < 0
-            or type(doc["markets"]) is not list or not 1 <= len(doc["markets"]) <= (3 if hybrid else 10)
+            or type(doc["markets"]) is not list or not 1 <= len(doc["markets"]) <= limit
             or type(doc["positions"]) is not dict):
         raise ValueError("invalid batch")
     numbers(doc[k] for k in FIELDS - {"schema", "minutes", "closed_ms", "entries_left",
@@ -123,6 +126,10 @@ class HybridBatch(Batch):
 
 class FlexBatch(HybridBatch):
     """Flexible prompt and extended evidence."""
+
+
+class ExperimentalBatch(FlexBatch):
+    """Five ranked markets or one active position."""
 
 
 class PromptTrialBatch(HybridBatch):

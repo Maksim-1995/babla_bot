@@ -46,7 +46,7 @@ def demo_credentials(env, experiment):
     return key, secret
 
 
-def configure(env, experiment, test_side=None, protect=False):
+def configure(env, experiment, test_side=None, protect=False, *, experimental=False):
     name = (env.get("LLM_DEMO_AGENT", "deepseek") or "").strip().lower()
     if name not in {"deepseek", "gpt"}:
         raise ValueError("LLM_DEMO_AGENT должен быть deepseek или gpt")
@@ -65,8 +65,10 @@ def configure(env, experiment, test_side=None, protect=False):
         if env.get("ARENA_PROVIDER_MODE") != "real" or env.get("ARENA_EXPERIMENT_ID") != experiment:
             raise ValueError("Требуются real и совпадающий ARENA_EXPERIMENT_ID")
         values = {k: v for k, v in env.items() if k.startswith(("ARENA_", "DEEPSEEK_", "MOZG_"))}
+    if experimental and (capital != 100 or test_side):
+        raise ValueError("Experimental требует капитал 100 USDT и multi-demo")
     cfg = arena.Config({**values, "ARENA_EXPERIMENT_ID": experiment,
-                        "ARENA_INITIAL_BALANCE": str(capital)}, only_agent=name)
+                        "ARENA_INITIAL_BALANCE": str(capital)}, only_agent=name, experimental_demo=experimental)
     if not (test_side or protect) and cfg.mode != "real":
         raise ValueError("Требуется явный платный профиль")
     if cfg.mode == "real":
@@ -76,9 +78,9 @@ def configure(env, experiment, test_side=None, protect=False):
         if (arena.VERSION != "spot-v1" or provider.thinking != "disabled"
                 or (provider.name, provider.model, provider.reasoning_effort) != expected[name]):
             raise ValueError("Demo требует deepseek-flash или openai/gpt-6-luna через MOZG без reasoning")
+    position = cfg.settings.max_position_usdt if experimental else min(capital * D("0.95"), Settings.max_position_usdt)
     cfg.settings = validate_private_settings(replace(
-        cfg.settings, mode="demo", api_key=key, api_secret=secret,
-        max_position_usdt=min(capital * D("0.95"), Settings.max_position_usdt)))
+        cfg.settings, mode="demo", api_key=key, api_secret=secret, max_position_usdt=position))
     cfg.protection_only = protect
     return cfg
 
@@ -484,6 +486,9 @@ def run(args):
             cfg = multi_demo.configure(env, args.experiment, args.protect_only)
         else:
             cfg = configure(env, args.experiment, args.test_side, args.protect_only)
+        timed_experiment = multi and cfg.settings.experimental_demo and not args.protect_only
+        if timed_experiment and args.seconds != 3600:
+            raise ValueError("Для Experimental задайте --seconds 3600")
         stopped = threading.Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous = signal.signal(sig, lambda *_: stopped.set())
@@ -494,9 +499,11 @@ def run(args):
         stack.callback(watchdog.stop)
 
         # Synchronous SDK reads may occupy the event loop until the POST guard.
-        timer = threading.Timer(args.seconds, stopped.set)
-        timer.start()
-        stack.callback(timer.cancel)
+        # Experimental keeps the same UID lock and watchdog while protecting open assets.
+        if not timed_experiment:
+            timer = threading.Timer(args.seconds, stopped.set)
+            timer.start()
+            stack.callback(timer.cancel)
 
         try:
             if args.resume_entries:

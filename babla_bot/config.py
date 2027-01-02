@@ -53,6 +53,7 @@ class Settings:
     limits_confirmed: bool = False
     _explicit_live: bool = field(default=False, init=False, repr=False, compare=False)
     block_entries: bool = False
+    experimental_demo: bool = False
 
     def __post_init__(self):
         decimal_fields = [name for name, value in vars(self).items() if isinstance(value, Decimal)]
@@ -60,7 +61,12 @@ class Settings:
             raise ValueError("Денежные параметры должны быть конечными числами")
         if self.mode not in {"paper", "demo", "live", "backtest"}:
             raise ValueError("Режим должен быть paper, demo, live или backtest")
-        if not ZERO < self.initial_capital <= MAX_INITIAL_CAPITAL:
+        if self.experimental_demo:
+            if (self.mode != "demo" or self.initial_capital != 100 or self.max_position_usdt != 25
+                    or self.risk_per_trade_usdt != Decimal("0.625")
+                    or self.max_daily_loss_usdt != Decimal("0.625")):
+                raise ValueError("Experimental требует фиксированный профиль Demo 100/25 USDT")
+        elif not ZERO < self.initial_capital <= MAX_INITIAL_CAPITAL:
             raise ValueError("Начальный капитал должен быть больше 0 и не более 10 USDT")
         for name in RISK_ENV:
             value = getattr(self, name)

@@ -148,3 +148,65 @@ def test_fee_and_risk_separate_from_stub(filters):
                       False, version=mc.FLEX, trace=events.append)
     assert denied["calls"] == denied["eligible"] == 0
     assert events[1]["risk_rejection"] and events[1]["stub_action"] is None
+
+
+EXPERIMENTAL_ENV = dict(MULTI_PROMPT=mc.EXPERIMENTAL, ARENA_CANDLES="60", MULTI_MINUTES="5",
+                        MULTI_DECISION_MINUTES="5", BOT_INITIAL_CAPITAL_USDT="100")
+
+
+def test_experimental_top_five():
+    flat = [(D(100), D(101), D(99), D(100), ZERO)] * 60
+    rows = []
+    for i in range(7):
+        row = dict(symbol=f"A{i}USDT", ask=D(100), bid=D(100), ohlcv=flat, min_usdt=D(5))
+        rows.append(hybrid.screen(row, D(24) if i else ZERO, None if i else "blocked",
+                                  D(".001"), D(10), experimental=True))
+    selected = hybrid.shortlist(rows, None, limit=5)
+    assert [r["symbol"] for r in selected] == [f"A{i}USDT" for i in range(1, 6)]
+    assert rows[0]["reason"] == "blocked" and rows[-1]["reason"] == "rank"
+    assert all(not r["setups"] for r in selected)
+
+
+@pytest.mark.parametrize("changes", [
+    {"MULTI_PROMPT": mc.FLEX}, {"BOT_INITIAL_CAPITAL_USDT": "101"},
+    {"MULTI_REQUESTS": "13", "ARENA_DEEPSEEK_DAILY_REQUESTS": "13"},
+    {"MULTI_DECISION_MINUTES": "15"}, {"MULTI_POSITIONS": "2"},
+])
+def test_experimental_profile_guards(lab, changes):
+    venue, start, _ = lab
+    with pytest.raises(ValueError):
+        start(**{**EXPERIMENTAL_ENV, **changes})
+    assert not venue.calls and not venue.placed
+
+
+def test_experimental_entry_and_timeout(lab):
+    venue, start, stack = lab
+    agent = start(**EXPERIMENTAL_ENV)
+    tick(agent)
+    messages = venue.calls[0]["messages"]
+    assert messages[0]["content"] == load_prompt(mc.EXPERIMENTAL)
+    doc = json.loads(messages[1]["content"])
+    assert doc["schema"] == mc.EXPERIMENTAL and not doc["markets"][0]["setups"]
+    assert D(doc["cash_usdt"]) == 100
+    assert D("24") < D(doc["markets"][0]["limit_usdt"]) <= 25
+    assert agent.db.assets()["ETHUSDT"][0] > 0
+    assert agent.db.portfolio().cash >= 75
+    stack.close()
+    venue.now += 3600000
+    agent = start(**EXPERIMENTAL_ENV)
+    tick(agent)
+    assert agent.protection_only and agent.active == "ETHUSDT"
+    assert len(venue.calls) == 1
+    venue.pair_price = D(90)
+    venue.now += 30000
+    tick(agent)
+    assert [r["side"] for r in agent.db.orders()] == ["Buy", "Sell"]
+    assert agent.stopped.is_set() and len(venue.calls) == 1
+
+
+def test_experimental_expiry_with_no_position(lab):
+    venue, start, _ = lab
+    agent = start(**EXPERIMENTAL_ENV)
+    agent.db.set_meta("experimental_end_ms", venue.now)
+    tick(agent)
+    assert agent.stopped.is_set() and not venue.calls and not venue.placed

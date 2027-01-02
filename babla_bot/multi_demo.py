@@ -52,8 +52,9 @@ def options(env):
                       int(env.get("MULTI_POSITIONS", 1)), env.get("MULTI_FEE_SOURCE", "demo"))
 
 
-VERSIONS = (multi_context.VERSION, multi_context.HYBRID, multi_context.FLEX)
+VERSIONS = (multi_context.VERSION, multi_context.HYBRID, multi_context.FLEX, multi_context.EXPERIMENTAL)
 BATCHES = {
+    multi_context.EXPERIMENTAL: multi_context.ExperimentalBatch,
     multi_context.HYBRID: multi_context.HybridBatch,
     multi_context.FLEX: multi_context.FlexBatch,
     "prompt": multi_context.PromptTrialBatch,
@@ -65,6 +66,9 @@ def select_batch(doc, rows, mode):
     """Prompt trial keeps v3 JSON. Selection trial keeps v4 fields and prompt."""
     if mode == multi_context.VERSION:
         return rows, doc, multi_context.Batch
+    if mode == multi_context.EXPERIMENTAL:
+        selected = hybrid.shortlist(rows, doc["active"], limit=5)
+        return selected, hybrid.compact(doc, selected, mode), BATCHES[mode]
     selected = hybrid.shortlist(rows, doc["active"])
     schema = multi_context.HYBRID if mode in (multi_context.HYBRID, "prompt") else multi_context.FLEX
     return selected, hybrid.compact(doc, selected, schema), BATCHES[mode]
@@ -73,7 +77,8 @@ def select_batch(doc, rows, mode):
 def schema_hash(version):
     market = {multi_context.VERSION: multi_context.MARKET,
               multi_context.HYBRID: multi_context.HYBRID_MARKET,
-              multi_context.FLEX: multi_context.FLEX_MARKET}[version]
+              multi_context.FLEX: multi_context.FLEX_MARKET,
+              multi_context.EXPERIMENTAL: multi_context.FLEX_MARKET}[version]
     return arena.digest(arena.encode([sorted(multi_context.FIELDS), sorted(market)]))
 
 
@@ -82,7 +87,8 @@ def configure(env, experiment, protect=False):
         raise ValueError("Неизвестный MULTI_PROMPT")
     if env.get("ARENA_INTERVAL_SECONDS") and not protect:
         raise ValueError("В multi-demo задайте MULTI_MINUTES и MULTI_DECISION_MINUTES без ARENA_INTERVAL_SECONDS")
-    cfg = llm_demo.configure(env, experiment, protect=protect)
+    experimental = env.get("MULTI_PROMPT") == multi_context.EXPERIMENTAL
+    cfg = llm_demo.configure(env, experiment, protect=protect, experimental=experimental)
     uid = env.get("MULTI_EXPECTED_UID") or ""
     if not uid.isascii() or not uid.isdigit() or not 1 <= len(uid) <= 20 or str(int(uid)) != uid or uid == "0":
         raise ValueError("Задайте UID выделенного Demo-счёта MULTI_EXPECTED_UID")
@@ -98,10 +104,13 @@ def configure(env, experiment, protect=False):
         raise ValueError("MULTI_AB=prompt или selection доступен только с spot-v4-flex")
     cfg.screen_mode = trial or cfg.multi_version
     if cfg.multi_version != multi_context.VERSION and cfg.count < hybrid.MIN_BARS:
-        raise ValueError("Для v3/v4 задайте ARENA_CANDLES=60..100")
+        raise ValueError("Для v3–v5 задайте ARENA_CANDLES=60..100")
     spec = cfg.multi = options(env)
     name = next(iter(cfg.providers))
-    if (not D("9.98") <= cfg.settings.initial_capital <= 10 or not 2 <= cfg.count <= 100
+    if experimental and (spec.minutes != 5 or spec.decision_minutes != 5 or spec.requests > 12
+                         or spec.fee_source != "demo"):
+        raise ValueError("Experimental требует 5 минут, комиссию Demo и до 12 запросов")
+    if (not 2 <= cfg.count <= 100 or (not experimental and not D("9.98") <= cfg.settings.initial_capital <= 10)
             or spec.requests > cfg.real[name].daily or D(spec.spread) > cfg.settings.max_spread_bps
             or (name == "gpt" and spec.credits <= 0)):
         raise ValueError("Проверьте капитал, окно, спред и явные лимиты запросов/credits")
@@ -128,7 +137,8 @@ def inspect_market(env, experiment=None):
     if experiment:
         from contextlib import closing
         cfg = configure(env, experiment, protect=True)
-        with closing(MultiStorage(":memory:", "demo", cfg.settings.initial_capital, spec.symbols)) as storage:
+        with closing(MultiStorage(":memory:", "demo", cfg.settings.initial_capital, spec.symbols,
+                                  experimental_demo=cfg.settings.experimental_demo)) as storage:
             client, _, _ = create_private_executor(cfg.settings, storage)
             if arena.digest(f"bybit-demo:{client.demo_uid()}") != cfg.wallet_id:
                 raise TradingHalt("Неожиданный UID Demo")
@@ -213,7 +223,10 @@ class MultiAgent(llm_demo.DemoAgent):
         self.interval_ms = self.spec.decision_minutes * 60000
         if self.protection_only:
             self.s = replace(self.s, max_position_usdt=D(saved["risk"]["max_position_usdt"]))
-        return MultiStorage(path, "demo", self.s.initial_capital, self.spec.symbols)
+        if (self.version == multi_context.EXPERIMENTAL) != self.s.experimental_demo:
+            raise ValueError("Для сопровождения нужен исходный профиль Experimental")
+        return MultiStorage(path, "demo", self.s.initial_capital, self.spec.symbols,
+                            experimental_demo=self.s.experimental_demo)
 
     def __init__(self, stack, cfg, *, client=None):
         super().__init__(stack, cfg, client=client)
@@ -221,6 +234,8 @@ class MultiAgent(llm_demo.DemoAgent):
             raise TradingHalt("UID Demo не совпадает с заявленным")
         if not self.protection_only:
             self.provider = replace(self.provider, on_dispatch=self.dispatched)
+        self.entry_deadline = None
+        self.session_end_ms = None
         self.metrics = DemoMetrics(self.emit)
         if isinstance(self.client, BybitClient):
             self.client.demo_metrics = self.metrics
@@ -349,7 +364,11 @@ class MultiAgent(llm_demo.DemoAgent):
                      for s, (qty, cost) in self.db.assets().items() if qty and s != self.db.symbol), ZERO)
         # Exclude all other dust from available position and loss budgets.
         fraction = self.s.stop_pct + 2 * self.s.fee_rate + (2 * self.s.max_slippage_bps + spread) / 10000
-        cap = min(self.s.max_position_usdt, self.s.initial_capital, self.s.risk_per_trade_usdt / fraction)
+        risk = self.s.risk_per_trade_usdt
+        if self.s.experimental_demo:
+            remaining_loss = self.s.max_daily_loss_usdt + p.cash - p.day_start_equity
+            risk = min(risk, remaining_loss)
+        cap = min(self.s.max_position_usdt, self.s.initial_capital, risk / fraction)
         cap -= other + max(p.cost_basis, p.btc * ask)
         return size_buy(p, ask, self.executor.instrument, self.s, spread,
                         max_notional=cap / (1 + self.s.fee_rate))
@@ -373,6 +392,8 @@ class MultiAgent(llm_demo.DemoAgent):
         return action
 
     def check_signal(self, action, q, now, *, reserved=None):
+        if self.s.experimental_demo and self.session_expired(now):
+            raise RiskRejected("experimental session expired")
         if self.db.get_meta("exit_pending") == "1" or self.active_symbol() != self.active:
             raise RiskRejected("stop or position priority")
         if (self.chosen != self.db.symbol or self.client.symbol != self.db.symbol
@@ -441,6 +462,8 @@ class MultiAgent(llm_demo.DemoAgent):
         self.initial_ms = now
         self.started_at = time.monotonic()
         self.deadline = self.started_at + min(self.cfg.timeout, self.initial_timeout, 15)
+        if self.entry_deadline is not None:
+            self.deadline = min(self.deadline, self.entry_deadline)
         self.assets_before = self.db.assets()
         self.sizes = {}
         markets = []
@@ -478,7 +501,8 @@ class MultiAgent(llm_demo.DemoAgent):
                               self.s.max_slippage_bps, active=m["symbol"] == self.active,
                               holding=self.assets_before[m["symbol"]][0],
                               flexible=mode in (multi_context.FLEX, "selection"),
-                              legacy_selection=mode == "selection") for m in markets]
+                              legacy_selection=mode == "selection",
+                              experimental=mode == multi_context.EXPERIMENTAL) for m in markets]
         for row in rows:
             rejection = self.sizes[row["symbol"]][1]
             row["risk_rejection"] = rejection
@@ -552,10 +576,29 @@ class MultiAgent(llm_demo.DemoAgent):
                       duration_ms=int((end - started) * 1000),
                       fresh_age_ms=self.protection_age(end))
 
+    def session_expired(self, now):
+        # Persist the exchange-time cutoff across restarts. A local monotonic
+        # deadline also covers slow collection, model latency and the POST guard.
+        if self.entry_deadline is None:
+            end = int(self.db.get_meta("experimental_end_ms", 0))
+            if not end:
+                end = now + 3_600_000
+                self.db.set_meta("experimental_end_ms", end)
+            self.session_end_ms = end
+            self.entry_deadline = time.monotonic() + (end - now) / 1000
+        return now >= self.session_end_ms or time.monotonic() >= self.entry_deadline
+
     async def batch_cycle(self, stopped, watchdog):
         self.stopped = stopped
         self.watchdog = watchdog
         now = self.protect_assets(watchdog)
+        if self.s.experimental_demo and not self.protection_only and self.session_expired(now):
+            self.protection_only = True
+            self.emit(operation="protection_only", active=self.active)
+        if self.protection_only and self.entry_deadline is not None:
+            if not self.active and not self.db.pending_orders() and not self.db.get_meta("wallet_warning"):
+                stopped.set()
+            return
         close = now // self.interval_ms * self.interval_ms
         if (stopped.is_set() or self.protection_only
                 or self.sql.execute("SELECT 1 FROM decisions WHERE candle>=?", (close,)).fetchone()):

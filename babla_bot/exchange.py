@@ -177,6 +177,7 @@ class BybitClient:
         return ("BTC", "USDT")
 
     def balances(self):
+        self.wallet_btc = None
         self.wallet_usdt = None
         response = self._call("get_wallet_balance", private=True,
                               accountType="UNIFIED", coin=",".join(self.wallet_coins))
@@ -225,6 +226,8 @@ class BybitClient:
             if min(available, *reserved) < ZERO:
                 raise ExchangeError("Отрицательный остаток или резерв кошелька; требуется сверка")
             balances[name] = available
+            if name == "BTC":
+                self.wallet_btc = wallet
             if name == "USDT":
                 self.wallet_usdt = wallet
         if not seen:

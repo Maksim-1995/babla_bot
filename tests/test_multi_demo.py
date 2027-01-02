@@ -11,7 +11,8 @@ import pytest
 
 from babla_bot import multi_demo as multi
 from babla_bot.execution import TradingHalt
-from babla_bot.models import D, Candle, Instrument, Quote
+from babla_bot.multi_ledger import MultiStorage
+from babla_bot.models import D, Fill, Candle, Instrument, Quote, floor_step
 from tests.test_llm_demo import Exchange, real_env, responder, transport
 
 
@@ -320,9 +321,52 @@ def test_sell_cannot_consume_owner_assets(lab, fee_currency):
     assert agent.db._checked_fill(replace(fill, fee=D(".0001"), fee_coin=fee_currency)) == fill.exec_value
     with pytest.raises(ValueError):
         agent.db._checked_fill(replace(fill, exec_value=fill.exec_value - D(".00000001")))
+    # BUY с marketUnit=quoteCoin: execQty (база) выводится execValue/execPrice и не
+    # квантуется qty_step; стоимость уже сверена в допуске, поэтому неквантованное
+    # количество само по себе не отвергается (подмена количества ловится при сверке
+    # cumExecQty в Executor._remote_fills).
+    qty = fill.qty + D(".000001")
+    assert agent.db._checked_fill(replace(fill, qty=qty, exec_value=qty*fill.price)) == qty*fill.price
+
+
+def test_checked_fill_quote_coin_buy_exec_qty(tmp_path):
+    # Регрессия «Неподтверждённое округление исполнения»: рыночная покупка с
+    # marketUnit=quoteCoin — execQty (база) выводится execValue/execPrice и не
+    # квантуется qty_step. _checked_fill должен принять такое исполнение, но
+    # продолжить блокировать необъяснимые расхождения стоимости и цены.
+    db = MultiStorage(":memory:", "demo", 100, symbols=("BTCUSDT",), experimental_demo=True)
+    link = "bb-regression-B-1700000000000"
+    db.conn.execute(
+        "INSERT INTO orders(link,side,qty,timestamp,status,symbol,price_step,qty_step,quote_step)"
+        " VALUES (?,?,?,?,?,?,?,?,?)",
+        (link, "Buy", str(D("24.9710390")), 1700000000000, "Prepared", "BTCUSDT",
+         "0.1", "0.000001", "1E-7"))
+    db.conn.commit()
+
+    price = D("47069.5")
+    qty = D("0.000530514218336714")   # не кратен qty_step=0.000001 (derived = execValue/execPrice)
+    exec_value = D("24.971039")     # кратен quote_step=1e-7; qty*price в рамках EXEC_VALUE_TOLERANCE
+    fee = D("0.00000053")
+    fill = Fill("exec-regression", link, "Buy", qty, price, fee, "BTC",
+                1700000000000, exec_value=exec_value, order_id="ord-regression",
+                symbol="BTCUSDT")
+
+    assert floor_step(qty, D("0.000001")) != qty   # исполнение реально не кратно шагу базы
+    value = db._checked_fill(fill)
+    assert value == exec_value
+    assert floor_step(price, D("0.1")) == price
+    assert floor_step(exec_value, D("1E-7")) == exec_value
+
+    # Точное совпадение произведения тоже принимается (ноль разницы — допустим).
+    exact_fill = replace(fill, qty=D("0.000530"), exec_value=D("24.946835"))
+    assert floor_step(exact_fill.qty, D("0.000001")) == exact_fill.qty
+    assert db._checked_fill(exact_fill) == exact_fill.exec_value
+
+    # Блокировка для необъяснимых расхождений сохраняется:
     with pytest.raises(ValueError):
-        qty = fill.qty + D(".000001")
-        agent.db._checked_fill(replace(fill, qty=qty, exec_value=qty*fill.price))
+        db._checked_fill(replace(fill, exec_value=exec_value + D("0.01")))
+    with pytest.raises(ValueError):
+        db._checked_fill(replace(fill, price=D("47069.55")))
 
 
 def test_same_candle_restart_and_fee_failure(lab):

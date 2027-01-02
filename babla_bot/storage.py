@@ -66,9 +66,12 @@ class Storage:
         db.conn.row_factory = sqlite3.Row
         return db
 
-    def __init__(self, path, mode, initial_capital):
+    def __init__(self, path, mode, initial_capital, *, experimental_demo=False):
         initial_capital = D(initial_capital)
-        if not ZERO < initial_capital <= 10:
+        if experimental_demo:
+            if mode != "demo" or initial_capital != 100:
+                raise ValueError("Experimental доступен только в Demo с 100 USDT")
+        elif not ZERO < initial_capital <= 10:
             raise ValueError("Начальный капитал должен быть больше 0 и не более 10 USDT")
         if mode not in {"paper", "demo", "live"}:
             raise ValueError("Неизвестный режим")

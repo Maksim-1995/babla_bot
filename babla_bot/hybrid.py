@@ -2,7 +2,7 @@
 from decimal import Decimal
 
 from .models import D, ZERO
-from .multi_context import FLEX, FLEX_MARKET, HYBRID, HYBRID_MARKET
+from .multi_context import EXPERIMENTAL, FLEX, FLEX_MARKET, HYBRID, HYBRID_MARKET
 from .strategy import ema_values
 
 MIN_BARS = 60
@@ -45,7 +45,7 @@ def features(bars):
 
 
 def screen(row, amount, rejection, fee, slippage, *, active=False, holding=ZERO,
-           flexible=False, legacy_selection=False):
+           flexible=False, legacy_selection=False, experimental=False):
     """Risk eligibility comes from the executor. Ranking never raises its cap."""
     ask, bid = D(row["ask"]), D(row["bid"])
     spread = (ask - bid) * 20000 / (ask + bid)
@@ -56,16 +56,25 @@ def screen(row, amount, rejection, fee, slippage, *, active=False, holding=ZERO,
                 entry_cost_usdt=amount * friction, exit_cost_usdt=size * friction,
                 active=active, regime="unknown")
     if len(row["ohlcv"]) < MIN_BARS:
-        info["reason"] = rejection or ("warmup" if flexible else None)
+        info["reason"] = rejection or ("warmup" if flexible or experimental else None)
         info["indicator_status"] = "warmup"
         return info
     f = features(row["ohlcv"])
     info.update(f)
     if not amount and active:
         info["reason"] = "exit review"
-    if flexible:
+    if flexible or experimental:
         original_reason = info["reason"]
         flex_screen(info, row["ohlcv"], friction)
+        if experimental:
+            if amount and not active and not original_reason:
+                # Strategy annotations never veto a technically valid entry.
+                info["reason"] = None
+                close = info["close"]
+                impulse = (close - info["previous_close"]) / close
+                trend = (close - info["ema9"]) / close
+                info["score"] = impulse + trend - 2 * friction
+            return info
         if not legacy_selection:
             return info
         # The control arm exposes the same fields but applies v3 eligibility.
@@ -135,20 +144,20 @@ def flex_screen(info, bars, friction):
     return info
 
 
-def shortlist(rows, active):
+def shortlist(rows, active, limit=3):
     if active:
         return [r for r in rows if r["symbol"] == active]
     ranked = sorted((r for r in rows if r["eligible"] and not r["reason"]),
                     key=lambda r: (-r["score"], r["symbol"]))
     for rank, row in enumerate(ranked, 1):
         row["rank"] = rank
-    for row in ranked[3:]:
+    for row in ranked[limit:]:
         row["reason"] = "rank"
-    return ranked[:3]
+    return ranked[:limit]
 
 
 def compact(doc, selected, schema=HYBRID):
-    fields = FLEX_MARKET if schema == FLEX else HYBRID_MARKET
+    fields = FLEX_MARKET if schema in (FLEX, EXPERIMENTAL) else HYBRID_MARKET
 
     def summary(row):
         return {key: (round(value, 10) if isinstance(value, Decimal) else value)
